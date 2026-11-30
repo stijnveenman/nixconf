@@ -18,6 +18,7 @@ in {
       hm.tuicr
       hm.hunk
       hm.ghostty
+      hm.rex
       hm.opencode
       hm.pi
       hm.agent-skills
