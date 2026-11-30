@@ -1,5 +1,5 @@
 /**
- * /watch-pr: watch the current branch's pull request for failing CI checks and
+ * /watch-pr [numbers…]: watch the current branch's pull request (or the given PRs) for failing CI checks and
  * review comments, and prompt the agent to fix them. Also exposed to the agent
  * as the `watch_pr` tool.
  *
@@ -43,6 +43,8 @@ type Thread = { path?: string; line?: number; comments: Comment[] };
 
 type Watch = {
   number: number;
+  title: string;
+  branch: string;
   owner: string;
   repo: string;
   url: string;
@@ -173,24 +175,31 @@ function postsPrComment(command: string): boolean {
 }
 
 export default function (pi: ExtensionAPI) {
-  let watch: Watch | undefined;
+  const watches = new Map<number, Watch>();
+  // True from sending a fix prompt until the agent picks it up, so only one PR's prompt is queued at a time.
+  let promptInFlight = false;
+  const isActive = (w: Watch) => watches.get(w.number) === w;
+  const widgetKey = (w: Watch) => `${WIDGET}-${w.number}`;
 
-  function stop(reason?: string) {
-    const current = watch;
-    if (!current) return;
-    watch = undefined;
-    current.abort.abort();
-    if (current.timer) clearTimeout(current.timer);
-    current.unsubscribeInput();
-    current.ctx.ui.setWidget(WIDGET, undefined);
-    if (reason) current.ctx.ui.notify(`Stopped watching PR #${current.number}: ${reason}`, "info");
+  function stop(w: Watch, reason?: string) {
+    if (!isActive(w)) return;
+    watches.delete(w.number);
+    w.abort.abort();
+    if (w.timer) clearTimeout(w.timer);
+    w.unsubscribeInput();
+    w.ctx.ui.setWidget(widgetKey(w), undefined);
+    if (reason) w.ctx.ui.notify(`Stopped watching PR #${w.number}: ${reason}`, "info");
+  }
+
+  function stopAll(reason?: string) {
+    for (const w of [...watches.values()]) stop(w, reason);
   }
 
   function installWidget(w: Watch) {
-    w.ctx.ui.setWidget(WIDGET, (tui, theme) => {
+    w.ctx.ui.setWidget(widgetKey(w), (tui, theme) => {
       let frame = 0;
       const interval = setInterval(() => {
-        if (watch !== w) return clearInterval(interval);
+        if (!isActive(w)) return clearInterval(interval);
         frame = (frame + 1) % SPINNER.length;
         tui.requestRender();
       }, 80);
@@ -262,6 +271,7 @@ export default function (pi: ExtensionAPI) {
           const lines = [
             theme.fg("accent", "● ") +
               theme.fg("accent", theme.bold("Watching PR ")) + hyperlink(theme.fg("accent", theme.bold(`#${w.number}`)), w.url) +
+              " " + theme.fg("muted", w.title) +
               " " + theme.fg("dim", `${w.owner}/${w.repo}`) + sep + theme.fg("muted", elapsed),
             `${tree("├─")} ${checks.icon} ${theme.bold("Checks")}   ${checks.text}`,
             ...checks.sub.map((s) => `${tree("│")}     ${tree("⎿")} ${theme.fg("muted", s)}`),
@@ -402,10 +412,10 @@ export default function (pi: ExtensionAPI) {
     const isIgnored = (c: Comment) => ignoredAuthors.has(c.author) || ignoredBodies.some((re) => re.test(c.body));
 
     const [checks, comments] = await Promise.all([fetchChecks(w), fetchComments(w)]);
-    if (watch !== w) return;
+    if (!isActive(w)) return;
 
     if (comments.state !== "OPEN") {
-      stop(`PR is ${comments.state.toLowerCase()}`);
+      stop(w, `PR is ${comments.state.toLowerCase()}`);
       return;
     }
 
@@ -437,7 +447,7 @@ export default function (pi: ExtensionAPI) {
       w.activity = undefined;
     }
     // Bail out if cancelled or the user started something meanwhile.
-    if (watch !== w || !w.ctx.isIdle()) return;
+    if (!isActive(w) || !w.ctx.isIdle() || promptInFlight) return;
 
     w.lastActivityAt = Date.now();
     if (newConflict) w.conflictNotified = true;
@@ -445,7 +455,10 @@ export default function (pi: ExtensionAPI) {
     for (const t of comments.threads) for (const c of t.comments) w.seenComments.add(c.id);
     for (const c of comments.general) w.seenComments.add(c.id);
 
-    const parts = [`PR #${w.number} (${w.url}) needs attention.`];
+    const parts = [
+      `PR #${w.number}: ${w.title} (${w.url}) needs attention. The issues below are from this PR only.`,
+      `Make sure the PR's branch \`${w.branch}\` is the one you change (check out its worktree/branch if you are not already on it).`,
+    ];
     if (ciSummary) {
       parts.push(`## Failing CI checks\n\n${ciSummary}\n\nFix the failing checks.`);
     }
@@ -470,28 +483,29 @@ export default function (pi: ExtensionAPI) {
     parts.push("Then commit and push.", NO_REPLY_NOTE);
 
     w.fixing = true;
+    promptInFlight = true;
     pi.sendUserMessage(parts.join("\n\n"));
   }
 
   function schedule(w: Watch, delayMs: number) {
-    if (watch !== w) return;
+    if (!isActive(w)) return;
     w.nextPollAt = Date.now() + delayMs;
     w.timer = setTimeout(async () => {
-      if (watch !== w) return;
+      if (!isActive(w)) return;
       if (!w.ctx.isIdle() || w.ctx.hasPendingMessages()) w.lastActivityAt = Date.now();
       const timeoutMinutes = readSettings(w.ctx).idleTimeoutMinutes;
       if (Date.now() - w.lastActivityAt >= timeoutMinutes * 60_000) {
-        stop(`no activity for ${formatDuration(timeoutMinutes * 60_000)}`);
+        stop(w, `no activity for ${formatDuration(timeoutMinutes * 60_000)}`);
         return;
       }
-      if (w.ctx.isIdle() && !w.ctx.hasPendingMessages() && !w.polling) {
+      if (w.ctx.isIdle() && !w.ctx.hasPendingMessages() && !promptInFlight && !w.polling) {
         w.polling = true;
         w.fixing = false;
         try {
           await poll(w);
           w.error = undefined;
         } catch (error) {
-          if (watch === w && !w.abort.signal.aborted) {
+          if (isActive(w) && !w.abort.signal.aborted) {
             w.error = `poll failed: ${(error as Error).message.split("\n")[0]}`;
           }
         } finally {
@@ -502,18 +516,16 @@ export default function (pi: ExtensionAPI) {
     }, delayMs);
   }
 
-  async function start(ctx: ExtensionContext): Promise<{ ok: boolean; message: string; level: "info" | "warning" | "error" }> {
-    stop();
-    try {
-      loadConfig(ctx);
-    } catch (error) {
-      return { ok: false, level: "error", message: `watch-pr config error: ${(error as Error).message}` };
-    }
-    const res = await pi.exec("gh", ["pr", "view", "--json", "number,url,state"], { cwd: ctx.cwd, timeout: 30_000 });
+  type StartResult = { ok: boolean; message: string; level: "info" | "warning" | "error" };
+
+  async function startOne(ctx: ExtensionContext, ref: string | undefined): Promise<StartResult & { w?: Watch }> {
+    const args = ["pr", "view", ...(ref ? [ref] : []), "--json", "number,url,state,title,headRefName"];
+    const res = await pi.exec("gh", args, { cwd: ctx.cwd, timeout: 30_000 });
     if (res.code !== 0) {
-      return { ok: false, level: "error", message: `No PR for the current branch: ${res.stderr.trim()}` };
+      const what = ref ? `PR ${ref}` : "the current branch";
+      return { ok: false, level: "error", message: `No PR for ${what}: ${res.stderr.trim()}` };
     }
-    const pr = JSON.parse(res.stdout) as { number: number; url: string; state: string };
+    const pr = JSON.parse(res.stdout) as { number: number; url: string; state: string; title: string; headRefName: string };
     if (pr.state !== "OPEN") {
       return { ok: false, level: "warning", message: `PR #${pr.number} is ${pr.state.toLowerCase()}` };
     }
@@ -524,6 +536,8 @@ export default function (pi: ExtensionAPI) {
 
     const w: Watch = {
       number: pr.number,
+      title: pr.title,
+      branch: pr.headRefName,
       owner,
       repo,
       url: pr.url,
@@ -538,20 +552,51 @@ export default function (pi: ExtensionAPI) {
       lastActivityAt: Date.now(),
     };
     w.unsubscribeInput = ctx.ui.onTerminalInput((data) => {
-      if (matchesKey(data, "escape")) stop("escape pressed");
+      if (matchesKey(data, "escape")) stopAll("escape pressed");
       return undefined;
     });
-    watch = w;
-    installWidget(w);
-    schedule(w, 0);
-    return { ok: true, level: "info", message: `Watching PR #${pr.number} (${pr.url})` };
+    return { ok: true, level: "info", message: `Watching PR #${pr.number}: ${pr.title} (${pr.url})`, w };
+  }
+
+  // No refs: watch the current branch's PR. Otherwise watch each given PR number/url.
+  async function start(ctx: ExtensionContext, refs: string[]): Promise<StartResult> {
+    stopAll();
+    promptInFlight = false;
+    try {
+      loadConfig(ctx);
+    } catch (error) {
+      return { ok: false, level: "error", message: `watch-pr config error: ${(error as Error).message}` };
+    }
+    const unique = [...new Set(refs)];
+    const results = [];
+    for (const ref of unique.length > 0 ? unique : [undefined]) results.push(await startOne(ctx, ref));
+    const messages: string[] = [];
+    for (const r of results) {
+      messages.push(r.message);
+      const w = r.w;
+      if (!w) continue;
+      if (watches.has(w.number)) {
+        w.unsubscribeInput();
+        continue;
+      }
+      watches.set(w.number, w);
+      installWidget(w);
+      schedule(w, 0);
+    }
+    const ok = results.some((r) => r.ok);
+    const level = ok ? (results.every((r) => r.ok) ? "info" : "warning") : results[0]!.level;
+    return { ok, level, message: messages.join("\n") };
+  }
+
+  function parseRefs(args: string): string[] {
+    return args.split(/[\s,]+/).map((a) => a.replace(/^#/, "")).filter(Boolean);
   }
 
   pi.registerCommand("watch-pr", {
-    description: "Watch the current branch's PR and fix failing CI checks and review comments",
-    handler: async (_args, ctx) => {
-      const result = await start(ctx);
-      if (!result.ok) ctx.ui.notify(result.message, result.level);
+    description: "Watch the current branch's PR (or the given PR numbers) and fix failing CI checks and review comments",
+    handler: async (args, ctx) => {
+      const result = await start(ctx, parseRefs(args ?? ""));
+      if (!result.ok || result.level !== "info") ctx.ui.notify(result.message, result.level);
     },
   });
 
@@ -559,14 +604,20 @@ export default function (pi: ExtensionAPI) {
     name: "watch_pr",
     label: "Watch PR",
     description:
-      "Start watching the current branch's open pull request. While the agent is idle, failing CI checks and new review comments are polled and sent back as prompts to fix. Replaces any existing watch.",
-    promptSnippet: "Watch the current branch's PR for failing CI and review comments",
+      "Start watching open pull requests. With no `prs`, watches the current branch's PR (using the current directory). With one or more PR numbers, watches each of them. While the agent is idle, failing CI checks, merge conflicts and new review comments are polled and sent back as prompts to fix; each prompt covers a single PR and names it. Replaces any existing watches.",
+    promptSnippet: "Watch the current branch's PR (or given PR numbers) for failing CI and review comments",
     promptGuidelines: [
-      "Use watch_pr right after creating a pull request, or when the user asks to watch, monitor or babysit the PR.",
+      "Use watch_pr right after creating a pull request, or when the user asks to watch, monitor or babysit one or more PRs. Omit `prs` for the current branch's PR.",
     ],
-    parameters: Type.Object({}),
-    async execute(_id, _params, _signal, _onUpdate, ctx) {
-      const result = await start(ctx);
+    parameters: Type.Object({
+      prs: Type.Optional(
+        Type.Array(Type.Union([Type.Number(), Type.String()]), {
+          description: "PR numbers (or URLs) to watch. Omit to watch the current branch's PR.",
+        }),
+      ),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const result = await start(ctx, (params.prs ?? []).map((p) => String(p).replace(/^#/, "")));
       return {
         content: [{ type: "text", text: result.message }],
         details: { ok: result.ok },
@@ -576,15 +627,19 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("input", async (event) => {
-    if (watch && event.source !== "extension") stop("user prompt");
+    if (watches.size > 0 && event.source !== "extension") stopAll("user prompt");
+  });
+
+  pi.on("agent_start", async () => {
+    promptInFlight = false;
   });
 
   pi.on("tool_call", async (event) => {
-    if (!watch || !isToolCallEventType("bash", event)) return;
+    if (watches.size === 0 || !isToolCallEventType("bash", event)) return;
     if (postsPrComment(event.input.command)) {
       return { block: true, reason: "watch-pr: posting PR comments or reviews is not allowed. Only change code." };
     }
   });
 
-  pi.on("session_shutdown", async () => stop());
+  pi.on("session_shutdown", async () => stopAll());
 }
