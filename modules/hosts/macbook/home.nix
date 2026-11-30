@@ -60,6 +60,7 @@ in {
       inputs.pi.packages.${pkgs.stdenv.hostPlatform.system}.default
       pkgs.todoist-cli
       pkgs.git-crypt
+      pkgs.agent-browser
 
       # formatting
       pkgs.nixd
