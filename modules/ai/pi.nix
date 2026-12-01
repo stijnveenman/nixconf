@@ -34,7 +34,7 @@ in {
         (pi.package {
           src = inputs.pi-packages;
           subdir = "packages/pi-subagents";
-          hash = "sha256-7apiyaAmbr5D2US6mZc+A9xIksP8TdKwwlJi4WIaSEs=";
+          hash = "sha256-e8FVjElaVn6jjlXrpryqKEeRtorNu+p+exet3QGH5m0=";
         })
         {
           name = "herdr-agent-state.ts";

@@ -16,7 +16,13 @@
       experimental-features = ["nix-command" "flakes"];
       substituters = ["https://nix-community.cachix.org"];
       trusted-public-keys = ["nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs="];
+      # Garbage-collect during builds when free space drops below 3 GiB, until
+      # 10 GiB is free; the weekly nh clean below does not run mid-build.
+      min-free = 3 * 1024 * 1024 * 1024;
+      max-free = 10 * 1024 * 1024 * 1024;
     };
+    # Hard-link identical store files (weekly timer, not on every build).
+    nix.optimise.automatic = true;
 
     networking.hostName = "herdr-remote";
     networking.useDHCP = true;
