@@ -11,3 +11,5 @@ For Jira tickets (e.g. schiphol.atlassian.net links), use `acli jira workitem vi
 
 Always use `rg` over `grep`
 Prefer a rebase over a merge commit when pulling in changes from main
+Use gh --attach when you want to attach a screenshot to a pull request
+Do not add meaningless comments unless they explain a specific edge case
