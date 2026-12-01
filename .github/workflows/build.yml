@@ -108,8 +108,10 @@ jobs:
           # Stop the background uploader first: two uploads of the same path at
           # once make atticd answer one of them with an internal server error.
           kill "$WATCH_PID" 2>/dev/null || true
+          # One upload at a time: parallel uploads of large paths over the slow
+          # tailnet link stall until TCP times out (os error 110).
           for attempt in 1 2 3; do
-            attic push "$ATTIC_CACHE" result* && exit 0
+            attic push -j 1 "$ATTIC_CACHE" result* && exit 0
             echo "Push attempt $attempt failed; retrying in 30s"
             sleep 30
           done
