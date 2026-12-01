@@ -2,7 +2,12 @@ return {
   "mrjones2014/smart-splits.nvim",
   lazy = false,
   opts = {
-    at_edge = "stop",
+    at_edge = function(ctx)
+      if vim.env.REX_BLOCK == nil then
+        return
+      end
+      vim.system({ "rex", "do", "focus_direction", "direction=" .. ctx.direction })
+    end,
   },
   keys = {
     { "<C-h>", function() require("smart-splits").move_cursor_left() end, desc = "Move to left split/pane" },
