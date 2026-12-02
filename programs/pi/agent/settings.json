@@ -4,6 +4,12 @@
   "defaultProvider": "github-copilot",
   "defaultModel": "claude-sonnet-5.5",
   "hideThinkingBlock": true,
+  "notices": {
+    "cacheMisses": true,
+    "cacheWarming": true,
+    "compactionCosts": true,
+    "reasoningDrops": true
+  },
   "defaultTools": [
     "+codemode"
   ],
