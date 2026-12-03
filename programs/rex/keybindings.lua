@@ -10,7 +10,7 @@ end
 bind("g", "pane.go_to")
 bind("w", "session.switch")
 bind("space", "session.switch")
-bind("shift+n", "session.new")
+bind("shift+n", "new_session")
 bind("shift+w", "session.rename")
 bind("shift+d", "session.close")
 
@@ -42,6 +42,8 @@ bind("z", "pane.zoom")
 bind("shift+p", "pane.rename")
 bind("[", "pane.copy_mode.enter")
 
+local terminal = "com.superlogical.terminal"
+
 -- misc
 bind("b", "client.sidebar.toggle")
 bind("s", "client.settings")
@@ -69,8 +71,6 @@ rex.action{
     if err ~= nil then error(err, 0) end
   end,
 }
-
-local terminal = "com.superlogical.terminal"
 
 local function focus_unless_nvim(key, direction)
   rex.bind(key, function(ctx)
