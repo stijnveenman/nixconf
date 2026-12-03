@@ -9,7 +9,7 @@ end
 -- workspaces
 bind("g", "pane.go_to")
 bind("w", "session.switch")
-bind("space", "switch_session")
+bind("space", "session.switch")
 bind("shift+n", "new_session")
 bind("shift+w", "session.rename")
 bind("shift+d", "session.close")
