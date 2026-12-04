@@ -16,8 +16,8 @@ bind("shift+d", "session.close")
 
 -- tabs
 bind("c", "client.tab.new")
-bind("n", "client.tab.next")
-bind("p", "client.tab.previous")
+bind("n", "session.next")
+bind("p", "session.previous")
 bind("shift+t", "client.tab.rename")
 bind("shift+x", "client.tab.close")
 for i = 1, 9 do
