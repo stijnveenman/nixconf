@@ -27,7 +27,10 @@
     "github-copilot/claude-haiku-5.5",
     "github-copilot/gpt-6.1-sol",
     "github-copilot/gpt-6.1-terra",
-    "github-copilot/gpt-6-luna"
+    "github-copilot/gpt-6-luna",
+    "github-copilot/gemini-4-carbon",
+    "github-copilot/gemini-4-hydrogen",
+    "github-copilot/gemini-4-neon"
   ],
   "tuiMode": "fullscreen",
   "packages": []
