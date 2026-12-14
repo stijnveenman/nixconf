@@ -49,7 +49,7 @@ pub struct Options {
     pub working_dir: Option<PathBuf>,
 
     /// Focus the new agent
-    #[arg(long)]
+    #[arg(short, long)]
     pub focus: bool,
 
     /// Generate the branch name from the prompt (set by the interactive form)
