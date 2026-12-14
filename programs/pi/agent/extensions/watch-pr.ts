@@ -22,10 +22,28 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { CONFIG_DIR_NAME, getAgentDir, isToolCallEventType } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, Theme, ThemeBg } from "@earendil-works/pi-coding-agent";
+import {
+  CONFIG_DIR_NAME,
+  getAgentDir,
+  getLanguageFromPath,
+  getMarkdownTheme,
+  highlightCode,
+  isToolCallEventType,
+} from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { hyperlink, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
+import {
+  Editor,
+  type EditorTheme,
+  type Focusable,
+  hyperlink,
+  Key,
+  Markdown,
+  matchesKey,
+  truncateToWidth,
+  visibleWidth,
+  wrapTextWithAnsi,
+} from "@earendil-works/pi-tui";
 
 type WatchSettings = {
   summaryModel: string;
@@ -39,7 +57,186 @@ type Check = { name: string; state: string; bucket: string; link: string; workfl
 
 type Comment = { id: string; author: string; body: string; url: string; createdAt: string };
 
-type Thread = { path?: string; line?: number; comments: Comment[] };
+type Thread = {
+  id: string;
+  path?: string;
+  line?: number;
+  startLine?: number;
+  diffSide?: "LEFT" | "RIGHT";
+  diffHunk?: string;
+  comments: Comment[];
+};
+
+type CopilotIssue =
+  | { kind: "thread"; thread: Thread }
+  | { kind: "general"; comment: Comment };
+
+type CopilotResolutionReason = "WONT_FIX" | "INVALID";
+
+type CopilotDecision =
+  | { action: "fix" }
+  | { action: "wont-fix" }
+  | { action: "incorrect" }
+  | { action: "fix-with-steering"; steering: string };
+
+const COPILOT_OPTIONS: ReadonlyArray<{ action: CopilotDecision["action"]; label: string; hint?: string }> = [
+  { action: "fix", label: "Fix" },
+  { action: "wont-fix", label: "Won't fix", hint: "resolve in GitHub" },
+  { action: "incorrect", label: "Incorrect", hint: "resolve in GitHub" },
+  { action: "fix-with-steering", label: "Fix with steering" },
+];
+
+const MAX_ISSUE_BODY_LINES = 22;
+const MAX_DIFF_PREVIEW_LINES = 10;
+
+type DiffLine = {
+  kind: "add" | "del" | "ctx";
+  oldLine?: number;
+  newLine?: number;
+  text: string;
+};
+
+function parseDiffHunk(diffHunk: string): DiffLine[] {
+  const result: DiffLine[] = [];
+  let oldLine = 0;
+  let newLine = 0;
+  let inHunk = false;
+
+  for (const raw of diffHunk.replace(/\r\n/g, "\n").split("\n")) {
+    const header = raw.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+    if (header) {
+      oldLine = Number(header[1]);
+      newLine = Number(header[2]);
+      inHunk = true;
+      continue;
+    }
+    if (!inHunk) continue;
+    if (raw.startsWith("\\")) continue;
+    if (raw.startsWith("+")) {
+      result.push({ kind: "add", newLine: newLine++, text: raw.slice(1) });
+    } else if (raw.startsWith("-")) {
+      result.push({ kind: "del", oldLine: oldLine++, text: raw.slice(1) });
+    } else if (raw.startsWith(" ")) {
+      result.push({ kind: "ctx", oldLine: oldLine++, newLine: newLine++, text: raw.slice(1) });
+    } else if (raw === "") {
+      result.push({ kind: "ctx", oldLine: oldLine++, newLine: newLine++, text: "" });
+    }
+  }
+  return result;
+}
+
+function isTargetDiffLine(line: DiffLine, thread: Thread): boolean {
+  if (thread.line === undefined) return false;
+  const start = thread.startLine ?? thread.line;
+  const end = thread.line;
+  if (thread.diffSide === "LEFT") {
+    return line.kind !== "add" && line.oldLine !== undefined && line.oldLine >= start && line.oldLine <= end;
+  }
+  return line.kind !== "del" && line.newLine !== undefined && line.newLine >= start && line.newLine <= end;
+}
+
+function selectDiffWindow(lines: DiffLine[], thread: Thread): DiffLine[] {
+  if (lines.length <= MAX_DIFF_PREVIEW_LINES) return lines;
+
+  let firstTarget = -1;
+  let lastTarget = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (isTargetDiffLine(lines[i]!, thread)) {
+      if (firstTarget === -1) firstTarget = i;
+      lastTarget = i;
+    }
+  }
+
+  if (firstTarget === -1) return lines.slice(-MAX_DIFF_PREVIEW_LINES);
+
+  const targetSpan = lastTarget - firstTarget + 1;
+  if (targetSpan >= MAX_DIFF_PREVIEW_LINES) {
+    return lines.slice(firstTarget, firstTarget + MAX_DIFF_PREVIEW_LINES);
+  }
+
+  const remaining = MAX_DIFF_PREVIEW_LINES - targetSpan;
+  const after = Math.min(3, Math.floor(remaining / 2), lines.length - 1 - lastTarget);
+  const before = remaining - after;
+  const start = Math.max(0, firstTarget - before);
+  const end = Math.min(lines.length, start + MAX_DIFF_PREVIEW_LINES);
+  return lines.slice(Math.max(0, end - MAX_DIFF_PREVIEW_LINES), end);
+}
+
+function renderDiffPreview(thread: Thread, width: number, theme: Theme): string[] {
+  if (!thread.diffHunk) return [];
+  const parsed = parseDiffHunk(thread.diffHunk);
+  if (parsed.length === 0) return [];
+
+  const visible = selectDiffWindow(parsed, thread);
+  const lang = thread.path ? getLanguageFromPath(thread.path) : undefined;
+  const plainCode = visible.map((l) => l.text.replace(/\t/g, "  "));
+  const highlighted = highlightCode(plainCode.join("\n"), lang);
+
+  const displayNum = (l: DiffLine) => (l.kind === "del" ? l.oldLine : (l.newLine ?? l.oldLine));
+  const numWidth = Math.max(2, ...visible.map((l) => String(displayNum(l) ?? "").length));
+  const innerWidth = Math.max(1, width - 2);
+
+  const lines: string[] = [];
+  for (let i = 0; i < visible.length; i++) {
+    const l = visible[i]!;
+    const target = isTargetDiffLine(l, thread);
+    const numStr = String(displayNum(l) ?? "").padStart(numWidth);
+    const marker = target ? theme.fg("accent", "▸") : " ";
+    const numStyled = target
+      ? theme.fg("accent", numStr)
+      : l.kind === "add"
+        ? theme.fg("toolDiffAdded", numStr)
+        : l.kind === "del"
+          ? theme.fg("toolDiffRemoved", numStr)
+          : theme.fg("dim", numStr);
+    const sign =
+      l.kind === "add"
+        ? theme.fg("toolDiffAdded", "+")
+        : l.kind === "del"
+          ? theme.fg("toolDiffRemoved", "-")
+          : " ";
+    const code = highlighted[i] ?? plainCode[i]!;
+    const raw = `${marker} ${numStyled} ${sign} ${code}`;
+    const truncated = truncateToWidth(raw, innerWidth);
+    const pad = " ".repeat(Math.max(0, innerWidth - visibleWidth(truncated)));
+    const padded = `${truncated}${pad}`;
+
+    const bg: ThemeBg | undefined =
+      l.kind === "add" ? "toolSuccessBg" : l.kind === "del" ? "toolErrorBg" : target ? "selectedBg" : undefined;
+    const styled = bg
+      ? theme.bg(bg, padded.replaceAll("\x1b[0m", `\x1b[0m${theme.getBgAnsi(bg)}`))
+      : padded;
+    lines.push(` ${styled}`);
+  }
+
+  lines.push(` ${theme.fg("borderMuted", "─".repeat(innerWidth))}`);
+  return lines;
+}
+
+function formatThreadLocation(thread: Thread): string {
+  const path = thread.path ?? "(file)";
+  if (thread.line === undefined) return path;
+  if (thread.startLine !== undefined && thread.startLine !== thread.line) {
+    return `${path}:${thread.startLine}-${thread.line}`;
+  }
+  return `${path}:${thread.line}`;
+}
+
+function isCopilotAuthor(author: string): boolean {
+  return author.toLowerCase().includes("copilot");
+}
+
+function isCopilotThread(t: Thread): boolean {
+  return t.comments.some((c) => isCopilotAuthor(c.author));
+}
+
+function isCopilotReviewOverview(c: Comment): boolean {
+  return /^## Pull request overview\b/i.test(c.body) || /\bCopilot reviewed \d+ out of \d+ changed files\b/i.test(c.body);
+}
+
+function issueComments(issue: CopilotIssue): Comment[] {
+  return issue.kind === "thread" ? issue.thread.comments : [issue.comment];
+}
 
 type Watch = {
   number: number;
@@ -178,6 +375,8 @@ export default function (pi: ExtensionAPI) {
   const watches = new Map<number, Watch>();
   // True from sending a fix prompt until the agent picks it up, so only one PR's prompt is queued at a time.
   let promptInFlight = false;
+  // True while the Copilot triage UI is open, so Escape goes to the UI and other PRs wait.
+  let triaging = false;
   const isActive = (w: Watch) => watches.get(w.number) === w;
   const widgetKey = (w: Watch) => `${WIDGET}-${w.number}`;
 
@@ -322,8 +521,8 @@ export default function (pi: ExtensionAPI) {
         latestOpinionatedReviews(first:30){ nodes{ state author{login} } }
         comments(last:50){ nodes{ id author{login} body url createdAt } }
         reviews(last:50){ nodes{ id author{login} body url createdAt: submittedAt } }
-        reviewThreads(last:100){ nodes{ isResolved path line
-          comments(first:50){ nodes{ id author{login} body url createdAt } } } }
+        reviewThreads(last:100){ nodes{ id isResolved path line startLine originalLine originalStartLine diffSide
+          comments(first:50){ nodes{ id author{login} body url createdAt diffHunk } } } }
       } } }`;
     const res = await gh(w, [
       "api", "graphql", "-f", `query=${query}`,
@@ -349,8 +548,267 @@ export default function (pi: ExtensionAPI) {
       general: [...pr.comments.nodes, ...pr.reviews.nodes].map(toComment),
       threads: (pr.reviewThreads.nodes as any[])
         .filter((t) => !t.isResolved)
-        .map((t): Thread => ({ path: t.path, line: t.line ?? undefined, comments: t.comments.nodes.map(toComment) })),
+        .map((t): Thread => ({
+          id: t.id,
+          path: t.path,
+          line: t.line ?? t.originalLine ?? undefined,
+          startLine: t.startLine ?? t.originalStartLine ?? undefined,
+          diffSide: t.diffSide ?? undefined,
+          diffHunk: t.comments.nodes[0]?.diffHunk || undefined,
+          comments: t.comments.nodes.map(toComment),
+        })),
     };
+  }
+
+  async function resolveCopilotThread(w: Watch, threadId: string, reason: CopilotResolutionReason): Promise<void> {
+    const mutation = `mutation($threadId:ID!,$reason:PullRequestReviewThreadResolutionReason){
+      resolveReviewThread(input:{threadId:$threadId,resolutionReason:$reason}){
+        thread{ id isResolved }
+      }
+    }`;
+    const res = await gh(w, [
+      "api", "graphql", "-f", `query=${mutation}`,
+      "-F", `threadId=${threadId}`,
+      "-F", `reason=${reason}`,
+    ]);
+    if (res.code !== 0) {
+      throw new Error(res.stderr.trim() || `gh api graphql exited ${res.code}`);
+    }
+    const parsed = JSON.parse(res.stdout) as { errors?: Array<{ message: string }> };
+    if (parsed.errors && parsed.errors.length > 0) {
+      throw new Error(parsed.errors.map((e) => e.message).join("; "));
+    }
+  }
+
+  async function triageCopilotIssue(
+    w: Watch,
+    issue: CopilotIssue,
+    index: number,
+    total: number,
+  ): Promise<CopilotDecision | null> {
+    const comments = issueComments(issue);
+    const location = issue.kind === "thread" ? formatThreadLocation(issue.thread) : "PR comment";
+    const url = comments[0]?.url;
+    const bodyMarkdown =
+      comments.length === 1
+        ? comments[0]!.body
+        : comments.map((c) => `**@${c.author}:**\n\n${c.body}`).join("\n\n---\n\n");
+
+    return w.ctx.ui.custom<CopilotDecision | null>(
+      (tui, theme, keybindings, done) => {
+        let optionIndex = 0;
+        let editMode = false;
+        let scrollOffset = 0;
+        let isFocused = false;
+        let cachedWidth: number | undefined;
+        let cachedLines: string[] | undefined;
+
+        const markdown = new Markdown(bodyMarkdown, 1, 0, getMarkdownTheme());
+        const editorTheme: EditorTheme = {
+          borderColor: (s) => theme.fg("accent", s),
+          selectList: {
+            selectedPrefix: (t) => theme.fg("accent", t),
+            selectedText: (t) => theme.fg("accent", t),
+            description: (t) => theme.fg("muted", t),
+            scrollInfo: (t) => theme.fg("dim", t),
+            noMatch: (t) => theme.fg("warning", t),
+          },
+        };
+        const editor = new Editor(tui, editorTheme);
+
+        function syncFocus() {
+          editor.focused = isFocused && editMode;
+        }
+
+        function invalidate() {
+          cachedWidth = undefined;
+          cachedLines = undefined;
+          markdown.invalidate();
+          editor.invalidate();
+        }
+
+        function refresh() {
+          cachedWidth = undefined;
+          cachedLines = undefined;
+          tui.requestRender();
+        }
+
+        editor.onSubmit = (value) => {
+          const trimmed = value.trim();
+          if (trimmed) {
+            done({ action: "fix-with-steering", steering: trimmed });
+          } else {
+            editMode = false;
+            editor.setText("");
+            syncFocus();
+            refresh();
+          }
+        };
+
+        function triggerOption(idx: number) {
+          const opt = COPILOT_OPTIONS[idx];
+          if (!opt) return;
+          if (opt.action === "fix-with-steering") {
+            optionIndex = idx;
+            editMode = true;
+            syncFocus();
+            refresh();
+            return;
+          }
+          done({ action: opt.action });
+        }
+
+        const component: Focusable & {
+          render(width: number): string[];
+          handleInput(data: string): void;
+          invalidate(): void;
+        } = {
+          get focused() {
+            return isFocused;
+          },
+          set focused(value: boolean) {
+            isFocused = value;
+            syncFocus();
+          },
+          handleInput(data: string) {
+            if (editMode) {
+              if (matchesKey(data, Key.escape)) {
+                editMode = false;
+                editor.setText("");
+                syncFocus();
+                refresh();
+                return;
+              }
+              editor.handleInput(data);
+              refresh();
+              return;
+            }
+
+            if (keybindings.matches(data, "tui.select.up")) {
+              optionIndex = (optionIndex - 1 + COPILOT_OPTIONS.length) % COPILOT_OPTIONS.length;
+              refresh();
+              return;
+            }
+            if (keybindings.matches(data, "tui.select.down")) {
+              optionIndex = (optionIndex + 1) % COPILOT_OPTIONS.length;
+              refresh();
+              return;
+            }
+            if (keybindings.matches(data, "tui.select.confirm")) {
+              triggerOption(optionIndex);
+              return;
+            }
+            if (keybindings.matches(data, "tui.select.cancel")) {
+              done(null);
+              return;
+            }
+            if (matchesKey(data, Key.pageUp) || matchesKey(data, "ctrl+u")) {
+              scrollOffset = Math.max(0, scrollOffset - Math.max(1, MAX_ISSUE_BODY_LINES - 2));
+              refresh();
+              return;
+            }
+            if (matchesKey(data, Key.pageDown) || matchesKey(data, "ctrl+d")) {
+              scrollOffset += Math.max(1, MAX_ISSUE_BODY_LINES - 2);
+              refresh();
+              return;
+            }
+            if (data === "1" || data === "2" || data === "3" || data === "4") {
+              triggerOption(Number(data) - 1);
+            }
+          },
+          render(width: number): string[] {
+            if (cachedLines && cachedWidth === width) return cachedLines;
+
+            const renderWidth = Math.max(1, width);
+            const lines: string[] = [];
+            const sep = theme.fg("dim", " · ");
+
+            const addWrappedWithPrefix = (prefix: string, text: string) => {
+              const prefixWidth = visibleWidth(prefix);
+              if (prefixWidth >= renderWidth) {
+                lines.push(...wrapTextWithAnsi(prefix + text, renderWidth));
+                return;
+              }
+              const wrapped = wrapTextWithAnsi(text, renderWidth - prefixWidth);
+              const continuation = " ".repeat(prefixWidth);
+              for (let i = 0; i < wrapped.length; i++) {
+                lines.push(`${i === 0 ? prefix : continuation}${wrapped[i]}`);
+              }
+            };
+
+            lines.push(theme.fg("accent", "─".repeat(renderWidth)));
+
+            const locationText = url ? hyperlink(theme.fg("accent", location), url) : theme.fg("accent", location);
+            const header =
+              theme.fg("accent", theme.bold(`Copilot issue ${index + 1}/${total}`)) +
+              sep +
+              theme.fg("muted", `PR #${w.number}`) +
+              sep +
+              locationText;
+            addWrappedWithPrefix(" ", header);
+            lines.push("");
+
+            const previewLines = issue.kind === "thread" ? renderDiffPreview(issue.thread, renderWidth, theme) : [];
+            const markdownLines = [...markdown.render(renderWidth)];
+            const allBodyLines = previewLines.length > 0 ? [...previewLines, "", ...markdownLines] : markdownLines;
+            const maxScroll = Math.max(0, allBodyLines.length - MAX_ISSUE_BODY_LINES);
+            if (scrollOffset > maxScroll) scrollOffset = maxScroll;
+            const visibleBody = allBodyLines.slice(scrollOffset, scrollOffset + MAX_ISSUE_BODY_LINES);
+            lines.push(...visibleBody);
+            if (allBodyLines.length > MAX_ISSUE_BODY_LINES) {
+              const start = scrollOffset + 1;
+              const end = scrollOffset + visibleBody.length;
+              addWrappedWithPrefix(
+                " ",
+                theme.fg("dim", `lines ${start}–${end} of ${allBodyLines.length} (PgUp/PgDn to scroll)`),
+              );
+            }
+
+            lines.push("");
+            for (let i = 0; i < COPILOT_OPTIONS.length; i++) {
+              const opt = COPILOT_OPTIONS[i]!;
+              const selected = i === optionIndex;
+              const isSteering = opt.action === "fix-with-steering";
+              const prefix = selected ? theme.fg("accent", "> ") : "  ";
+              const color = selected || (isSteering && editMode) ? "accent" : "text";
+              const showHint = opt.hint && issue.kind === "thread";
+              const label =
+                theme.fg(color, `${i + 1}. ${opt.label}${isSteering && editMode ? " ✎" : ""}`) +
+                (showHint ? theme.fg("dim", ` (${opt.hint})`) : "");
+              addWrappedWithPrefix(prefix, label);
+            }
+
+            if (editMode) {
+              lines.push("");
+              addWrappedWithPrefix(" ", theme.fg("muted", "Steering instructions:"));
+              for (const line of editor.render(Math.max(1, renderWidth - 2))) {
+                lines.push(` ${line}`);
+              }
+            }
+
+            lines.push("");
+            const footer = editMode
+              ? "Enter to submit · Esc to go back"
+              : "↑↓ navigate · 1–4 quick select · Enter to select · Esc to skip";
+            addWrappedWithPrefix(" ", theme.fg("dim", footer));
+            lines.push(theme.fg("accent", "─".repeat(renderWidth)));
+
+            cachedWidth = width;
+            cachedLines = lines.map((line) => truncateToWidth(line, renderWidth));
+            return cachedLines;
+          },
+          invalidate,
+        };
+
+        return component;
+      },
+      {
+        blocked: {
+          kind: "question",
+          message: `Copilot issue ${index + 1}/${total} on PR #${w.number}`,
+        },
+      },
+    );
   }
 
   async function failedLog(w: Watch, check: Check): Promise<string | undefined> {
@@ -428,6 +886,19 @@ export default function (pi: ExtensionAPI) {
       (c) => c.body && !w.seenComments.has(c.id) && !isIgnored(c) && c.createdAt >= w.startedAt,
     );
 
+    const copilotThreads = newThreads.filter(isCopilotThread);
+    const otherThreads = newThreads.filter((t) => !isCopilotThread(t));
+    const copilotReviewOverviews = newGeneral.filter((c) => isCopilotAuthor(c.author) && isCopilotReviewOverview(c));
+    const copilotGeneral = newGeneral.filter((c) => isCopilotAuthor(c.author) && !isCopilotReviewOverview(c));
+    const otherGeneral = newGeneral.filter((c) => !isCopilotAuthor(c.author));
+
+    const copilotIssues: CopilotIssue[] = [
+      ...copilotThreads.map((thread): CopilotIssue => ({ kind: "thread", thread })),
+      ...copilotGeneral.map((comment): CopilotIssue => ({ kind: "general", comment })),
+    ];
+
+    for (const c of copilotReviewOverviews) w.seenComments.add(c.id);
+
     const failed = checks.filter((c) => c.bucket === "fail" && !w.seenChecks.has(`${c.name}|${c.link}`));
     w.checks = checks;
     w.unresolvedThreads = comments.threads.length;
@@ -437,7 +908,15 @@ export default function (pi: ExtensionAPI) {
     if (!comments.conflicting) w.conflictNotified = false;
     if (checks.some((c) => c.bucket === "pending")) w.lastActivityAt = Date.now();
 
-    if (failed.length === 0 && newThreads.length === 0 && newGeneral.length === 0 && !newConflict) return;
+    if (
+      failed.length === 0 &&
+      otherThreads.length === 0 &&
+      otherGeneral.length === 0 &&
+      copilotIssues.length === 0 &&
+      !newConflict
+    ) {
+      return;
+    }
 
     if (failed.length > 0) w.activity = "fetching failed logs…";
     let ciSummary: string | undefined;
@@ -447,13 +926,101 @@ export default function (pi: ExtensionAPI) {
       w.activity = undefined;
     }
     // Bail out if cancelled or the user started something meanwhile.
+    if (!isActive(w) || !w.ctx.isIdle() || promptInFlight || triaging) return;
+
+    const acceptedCopilotIssues: Array<{ issue: CopilotIssue; steering?: string }> = [];
+    let resolvedCopilotCount = 0;
+
+    if (copilotIssues.length > 0) {
+      if (w.ctx.mode !== "tui") {
+        w.ctx.ui.notify(
+          `PR #${w.number}: ${copilotIssues.length} Copilot issue${copilotIssues.length === 1 ? "" : "s"} require interactive triage`,
+          "warning",
+        );
+        for (const issue of copilotIssues) {
+          for (const c of issueComments(issue)) w.seenComments.add(c.id);
+        }
+      } else {
+        triaging = true;
+        try {
+          for (let i = 0; i < copilotIssues.length; i++) {
+            if (!isActive(w)) return;
+            const issue = copilotIssues[i]!;
+            w.activity = `triaging Copilot issue ${i + 1}/${copilotIssues.length}…`;
+            const decision = await triageCopilotIssue(w, issue, i, copilotIssues.length);
+            w.lastActivityAt = Date.now();
+            if (!isActive(w)) return;
+
+            if (!decision) {
+              for (let j = i; j < copilotIssues.length; j++) {
+                for (const c of issueComments(copilotIssues[j]!)) w.seenComments.add(c.id);
+              }
+              const remaining = copilotIssues.length - i;
+              w.ctx.ui.notify(
+                `Skipped ${remaining} remaining Copilot issue${remaining === 1 ? "" : "s"} on PR #${w.number}`,
+                "info",
+              );
+              break;
+            }
+
+            for (const c of issueComments(issue)) w.seenComments.add(c.id);
+
+            if (decision.action === "fix") {
+              acceptedCopilotIssues.push({ issue });
+            } else if (decision.action === "fix-with-steering") {
+              acceptedCopilotIssues.push({ issue, steering: decision.steering });
+            } else {
+              const reason: CopilotResolutionReason = decision.action === "wont-fix" ? "WONT_FIX" : "INVALID";
+              const label = decision.action === "wont-fix" ? "Won't fix" : "Incorrect";
+              if (issue.kind === "thread") {
+                w.activity = `resolving Copilot thread (${label})…`;
+                try {
+                  await resolveCopilotThread(w, issue.thread.id, reason);
+                  resolvedCopilotCount++;
+                  if (w.unresolvedThreads !== undefined && w.unresolvedThreads > 0) {
+                    w.unresolvedThreads--;
+                  }
+                } catch (error) {
+                  w.ctx.ui.notify(
+                    `Failed to resolve Copilot thread on PR #${w.number}: ${(error as Error).message}`,
+                    "error",
+                  );
+                }
+              }
+            }
+          }
+        } finally {
+          triaging = false;
+          w.activity = undefined;
+          w.lastActivityAt = Date.now();
+        }
+      }
+    }
+
     if (!isActive(w) || !w.ctx.isIdle() || promptInFlight) return;
 
     w.lastActivityAt = Date.now();
     if (newConflict) w.conflictNotified = true;
     for (const c of failed) w.seenChecks.add(`${c.name}|${c.link}`);
-    for (const t of comments.threads) for (const c of t.comments) w.seenComments.add(c.id);
-    for (const c of comments.general) w.seenComments.add(c.id);
+    for (const t of otherThreads) for (const c of t.comments) w.seenComments.add(c.id);
+    for (const c of otherGeneral) w.seenComments.add(c.id);
+
+    const hasAgentWork =
+      !!ciSummary ||
+      otherThreads.length > 0 ||
+      otherGeneral.length > 0 ||
+      acceptedCopilotIssues.length > 0 ||
+      newConflict;
+
+    if (!hasAgentWork) {
+      if (resolvedCopilotCount > 0) {
+        w.ctx.ui.notify(
+          `Resolved ${resolvedCopilotCount} Copilot issue${resolvedCopilotCount === 1 ? "" : "s"} on PR #${w.number}`,
+          "info",
+        );
+      }
+      return;
+    }
 
     const parts = [
       `PR #${w.number}: ${w.title} (${w.url}) needs attention. The issues below are from this PR only.`,
@@ -462,20 +1029,32 @@ export default function (pi: ExtensionAPI) {
     if (ciSummary) {
       parts.push(`## Failing CI checks\n\n${ciSummary}\n\nFix the failing checks.`);
     }
-    if (newThreads.length > 0 || newGeneral.length > 0) {
+    if (otherThreads.length > 0 || otherGeneral.length > 0) {
       const sections: string[] = [];
-      if (newThreads.length > 0) {
+      if (otherThreads.length > 0) {
         sections.push(
           `### Unresolved review threads\n\n` +
-            newThreads
+            otherThreads
               .map((t) => `#### ${t.path ?? "(file)"}${t.line ? `:${t.line}` : ""}\n\n${t.comments.map(formatComment).join("\n\n")}`)
               .join("\n\n"),
         );
       }
-      if (newGeneral.length > 0) sections.push(`### New PR comments\n\n${newGeneral.map(formatComment).join("\n\n")}`);
+      if (otherGeneral.length > 0) sections.push(`### New PR comments\n\n${otherGeneral.map(formatComment).join("\n\n")}`);
       parts.push(
         `## Review feedback\n\n${sections.join("\n\n")}\n\nAddress the review feedback items above where they are valid.`,
       );
+    }
+    if (acceptedCopilotIssues.length > 0) {
+      const formatted = acceptedCopilotIssues.map(({ issue, steering }, idx) => {
+        const heading =
+          issue.kind === "thread"
+            ? `### Issue ${idx + 1}: ${issue.thread.path ?? "(file)"}${issue.thread.line ? `:${issue.thread.line}` : ""}`
+            : `### Issue ${idx + 1}: PR comment`;
+        const body = issueComments(issue).map(formatComment).join("\n\n");
+        const steeringBlock = steering ? `\n\n**User steering:** ${steering}` : "";
+        return `${heading}\n\n${body}${steeringBlock}`;
+      });
+      parts.push(`## Copilot review issues to fix\n\n${formatted.join("\n\n")}\n\nFix each Copilot issue listed above, following any user steering instructions.`);
     }
     if (newConflict) {
       parts.push("## Merge conflicts\n\nThe PR has merge conflicts with its base branch. Merge or rebase the base branch, resolve the conflicts, and push.");
@@ -492,13 +1071,13 @@ export default function (pi: ExtensionAPI) {
     w.nextPollAt = Date.now() + delayMs;
     w.timer = setTimeout(async () => {
       if (!isActive(w)) return;
-      if (!w.ctx.isIdle() || w.ctx.hasPendingMessages()) w.lastActivityAt = Date.now();
+      if (!w.ctx.isIdle() || w.ctx.hasPendingMessages() || triaging) w.lastActivityAt = Date.now();
       const timeoutMinutes = readSettings(w.ctx).idleTimeoutMinutes;
       if (Date.now() - w.lastActivityAt >= timeoutMinutes * 60_000) {
         stop(w, `no activity for ${formatDuration(timeoutMinutes * 60_000)}`);
         return;
       }
-      if (w.ctx.isIdle() && !w.ctx.hasPendingMessages() && !promptInFlight && !w.polling) {
+      if (w.ctx.isIdle() && !w.ctx.hasPendingMessages() && !promptInFlight && !triaging && !w.polling) {
         w.polling = true;
         w.fixing = false;
         try {
@@ -552,7 +1131,7 @@ export default function (pi: ExtensionAPI) {
       lastActivityAt: Date.now(),
     };
     w.unsubscribeInput = ctx.ui.onTerminalInput((data) => {
-      if (matchesKey(data, "escape")) stopAll("escape pressed");
+      if (!triaging && matchesKey(data, "escape")) stopAll("escape pressed");
       return undefined;
     });
     return { ok: true, level: "info", message: `Watching PR #${pr.number}: ${pr.title} (${pr.url})`, w };
