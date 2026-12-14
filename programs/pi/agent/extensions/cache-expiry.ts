@@ -8,6 +8,7 @@ import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-wor
 const DEFAULT_CACHE_TTL_MS = 5 * 60 * 1000;
 const POLL_INTERVAL_MS = 15_000;
 const WIDGET_KEY = "cache-expiry";
+const NEW_SESSION_CMD = "cache-expiry-new-session";
 
 function getCacheTtlMs(ctx: ExtensionContext): number {
   const retention = process.env.PI_CACHE_RETENTION === "long" ? "long" : "short";
@@ -80,6 +81,23 @@ function getExpiredMinutes(ctx: ExtensionContext): number | undefined {
 export default function (pi: ExtensionAPI) {
   let latestCtx: ExtensionContext | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
+  let pendingEditorText: string | undefined;
+
+  pi.registerCommand(NEW_SESSION_CMD, {
+    description: "Start a new session while preserving the pending prompt",
+    handler: async (_args, ctx) => {
+      const text = pendingEditorText;
+      pendingEditorText = undefined;
+      const result = await ctx.newSession({
+        withSession: async (nextCtx) => {
+          if (text !== undefined) nextCtx.ui.setEditorText(text);
+        },
+      });
+      if (result.cancelled && text !== undefined) {
+        ctx.ui.setEditorText(text);
+      }
+    },
+  });
 
   const stopTimer = () => {
     if (timer !== undefined) {
@@ -142,17 +160,25 @@ export default function (pi: ExtensionAPI) {
     const estimate = estimateRebillCost(ctx);
     const estimateText =
       estimate && estimate.cost > 0
-        ? ` Estimated re-bill: ~${formatCost(estimate.cost)} (${formatTokens(estimate.tokens)} tokens).`
+        ? ` · est. re-bill ~${formatCost(estimate.cost)} (${formatTokens(estimate.tokens)} tokens)`
         : "";
-    const send = await ctx.ui.confirm(
-      "Prompt cache likely expired",
-      `Cache expired (${minutes} min).${estimateText} Send anyway?`,
+    const choice = await ctx.ui.select(
+      `Prompt cache likely expired (${minutes} min${estimateText})`,
+      ["Send anyway", "Start new session", "Cancel"],
+      { blockedKind: "permission" },
     );
-    if (!send) {
-      ctx.ui.setEditorText(event.text);
+    if (choice === "Send anyway") {
+      ctx.ui.setWidget(WIDGET_KEY, undefined);
+      return { action: "continue" };
+    }
+    if (choice === "Start new session") {
+      pendingEditorText = event.text;
+      queueMicrotask(() => {
+        pi.sendUserMessage(`/${NEW_SESSION_CMD}`, { expandPromptTemplates: true });
+      });
       return { action: "handled" };
     }
-    ctx.ui.setWidget(WIDGET_KEY, undefined);
-    return { action: "continue" };
+    ctx.ui.setEditorText(event.text);
+    return { action: "handled" };
   });
 }
