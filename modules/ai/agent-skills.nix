@@ -10,11 +10,7 @@ in {
     lib,
     ...
   }: let
-    # `worktree` was never linked for Pi either; keep it out.
-    excluded = ["worktree"];
-    names =
-      lib.filter (name: !(builtins.elem name excluded))
-      (builtins.attrNames (builtins.readDir ../../programs/agents/skills));
+    names = builtins.attrNames (builtins.readDir ../../programs/agents/skills);
     links = dir:
       lib.listToAttrs (map (name: {
           name = "${dir}/${name}";
