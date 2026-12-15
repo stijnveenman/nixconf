@@ -911,7 +911,7 @@ export default function (pi: ExtensionAPI) {
     if (!isActive(w) || !w.ctx.isIdle() || promptInFlight || triaging) return;
 
     const acceptedCopilotIssues: Array<{ thread: Thread; steering?: string }> = [];
-    let resolvedCopilotCount = 0;
+    const pendingResolutions: Array<Promise<boolean>> = [];
 
     if (copilotThreads.length > 0) {
       if (w.ctx.mode !== "tui") {
@@ -953,20 +953,25 @@ export default function (pi: ExtensionAPI) {
               acceptedCopilotIssues.push({ thread, steering: decision.steering });
             } else {
               const reason: CopilotResolutionReason = decision.action === "wont-fix" ? "WONT_FIX" : "INVALID";
-              const label = decision.action === "wont-fix" ? "Won't fix" : "Incorrect";
-              w.activity = `resolving Copilot thread (${label})…`;
-              try {
-                await resolveCopilotThread(w, thread.id, reason);
-                resolvedCopilotCount++;
-                if (w.unresolvedThreads !== undefined && w.unresolvedThreads > 0) {
-                  w.unresolvedThreads--;
-                }
-              } catch (error) {
-                w.ctx.ui.notify(
-                  `Failed to resolve Copilot thread on PR #${w.number}: ${(error as Error).message}`,
-                  "error",
-                );
-              }
+              pendingResolutions.push(
+                resolveCopilotThread(w, thread.id, reason).then(
+                  () => {
+                    if (w.unresolvedThreads !== undefined && w.unresolvedThreads > 0) {
+                      w.unresolvedThreads--;
+                    }
+                    return true;
+                  },
+                  (error) => {
+                    if (!w.abort.signal.aborted) {
+                      w.ctx.ui.notify(
+                        `Failed to resolve Copilot thread on PR #${w.number}: ${(error as Error).message}`,
+                        "error",
+                      );
+                    }
+                    return false;
+                  },
+                ),
+              );
             }
           }
         } finally {
@@ -993,11 +998,16 @@ export default function (pi: ExtensionAPI) {
       newConflict;
 
     if (!hasAgentWork) {
-      if (resolvedCopilotCount > 0) {
-        w.ctx.ui.notify(
-          `Resolved ${resolvedCopilotCount} Copilot issue${resolvedCopilotCount === 1 ? "" : "s"} on PR #${w.number}`,
-          "info",
-        );
+      if (pendingResolutions.length > 0) {
+        void Promise.all(pendingResolutions).then((results) => {
+          const resolved = results.filter(Boolean).length;
+          if (resolved > 0 && isActive(w)) {
+            w.ctx.ui.notify(
+              `Resolved ${resolved} Copilot issue${resolved === 1 ? "" : "s"} on PR #${w.number}`,
+              "info",
+            );
+          }
+        });
       }
       return;
     }
