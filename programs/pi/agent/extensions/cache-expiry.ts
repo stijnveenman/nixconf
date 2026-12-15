@@ -7,6 +7,7 @@ import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-wor
 
 const DEFAULT_CACHE_TTL_MS = 5 * 60 * 1000;
 const POLL_INTERVAL_MS = 15_000;
+const MIN_CONTEXT_PERCENT = 25;
 const WIDGET_KEY = "cache-expiry";
 const NEW_SESSION_CMD = "cache-expiry-new-session";
 
@@ -71,6 +72,8 @@ function estimateRebillCost(ctx: ExtensionContext): { tokens: number; cost: numb
 }
 
 function getExpiredMinutes(ctx: ExtensionContext): number | undefined {
+  const percent = ctx.getContextUsage()?.percent;
+  if (percent == null || percent <= MIN_CONTEXT_PERCENT) return undefined;
   const lastTimestamp = getLastCacheTimestamp(ctx.sessionManager.getBranch());
   if (lastTimestamp === undefined) return undefined;
   const idleMs = Date.now() - lastTimestamp;
