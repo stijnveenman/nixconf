@@ -24,6 +24,40 @@ if name == "wt":
     if os.environ.get("FAIL_WT"):
         sys.exit(1)
     print(json.dumps({"path": "/tmp/checkouts/feature one"}))
+elif name == "rex":
+    if args == ["ls", "--json"]:
+        sessions = []
+        if os.environ.get("EXISTING_REX_SESSION"):
+            sessions.append({
+                "session_id": "session:existing",
+                "label": os.environ["EXISTING_REX_SESSION"],
+            })
+        print(json.dumps({"sessions": sessions}))
+    elif args[:2] == ["session", "inspect"]:
+        print(json.dumps({
+            "session_id": args[2],
+            "active_window_id": "window:2",
+            "windows": [
+                {"window_id": "window:1", "focused_block_id": "block:old"},
+                {"window_id": "window:2", "focused_block_id": "block:active"},
+            ],
+        }))
+    elif args[:1] == ["new"]:
+        print(json.dumps({
+            "session_id": "session:new",
+            "initial_windows": [{"window_id": "window:1", "block_ids": ["block:root"]}],
+        }))
+    elif args[:1] == ["split"]:
+        if os.environ.get("FAIL_START"):
+            sys.exit(1)
+        print(json.dumps({"block_ids": ["block:pi"]}))
+    elif args[:2] == ["window", "new"]:
+        print(json.dumps({"window_id": "window:new", "block_ids": ["block:pi"]}))
+    elif args[:2] == ["do", "session.select"] and os.environ.get("FAIL_SELECT"):
+        print("remote control disabled", file=sys.stderr)
+        sys.exit(1)
+    else:
+        print("{}")
 elif args[:2] == ["worktree", "list"]:
     print(json.dumps({"result": {"source": {"repo_root": "/tmp/primary repo"}}}))
 elif args[:2] == ["worktree", "open"]:
@@ -63,21 +97,30 @@ with tempfile.TemporaryDirectory(prefix="wt-start-test-") as temp:
     calls = root / "calls.jsonl"
     bindir = root / "bin"
     bindir.mkdir()
-    env = dict(os.environ, CALLS=str(calls), PATH=f"{bindir}:{os.environ['PATH']}")
-    for name in ("wt", "herdr", "git", "gh"):
+    base_env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith(("HERDR_", "REX_")) and k != "TERM_PROGRAM"
+    }
+    base_env.update(CALLS=str(calls), PATH=f"{bindir}:{os.environ['PATH']}")
+    herdr_env = dict(base_env, TERM_PROGRAM="herdr", HERDR_PANE_ID="w0:p0")
+    rex_env = dict(base_env, TERM_PROGRAM="rex", REX_BLOCK="block:0")
+    for name in ("wt", "herdr", "rex", "git", "gh"):
         mock = bindir / name
         mock.write_text(MOCK)
         mock.chmod(0o755)
 
-    def run(args, **overrides):
+    def run_with(mux_env, args, **overrides):
         calls.write_text("")
-        (root / "calls.jsonl.get-count").unlink(missing_ok=True)
-        (root / "calls.jsonl.start-count").unlink(missing_ok=True)
+        for suffix in (".get-count", ".start-count", ".key-count"):
+            (root / f"calls.jsonl{suffix}").unlink(missing_ok=True)
         result = subprocess.run(
             [str(SCRIPT), *args],
-            env=dict(env, **overrides), capture_output=True, text=True,
+            env=dict(mux_env, **overrides), capture_output=True, text=True,
         )
         return result, [json.loads(line) for line in calls.read_text().splitlines()]
+
+    def run(args, **overrides):
+        return run_with(herdr_env, args, **overrides)
 
     prompt = "Fix 'quotes', $HOME and $(touch /tmp/never-run-wt-test)\nsecond line"
     result, log = run(["feature-one", "--base", "origin/main", "-p", prompt])
@@ -180,4 +223,62 @@ with tempfile.TemporaryDirectory(prefix="wt-start-test-") as temp:
     assert "may already have been sent" in result.stderr
     assert sum(call[:3] == ["herdr", "agent", "prompt"] for call in log) == 1
 
-print("PASS: creation, base selection, parent nesting, pane layout, prompt quoting, existing branches, argument validation and failures")
+    # Missing mux environment fails before creating a worktree.
+    result, log = run_with(base_env, ["feature"])
+    assert result.returncode != 0
+    assert "cannot detect terminal multiplexer" in result.stderr
+    assert not any(call[0] in ("wt", "herdr", "rex") for call in log)
+
+    # Rex: new session uses worktree/branch name without repo prefix and splits directly into direnv exec . pi.
+    result, log = run_with(
+        rex_env,
+        ["feat/new-thing", "--base", "origin/main", "-m", "anthropic/claude", "-e", "high", "-p", prompt],
+    )
+    assert result.returncode == 0, result.stderr
+    assert not any(call[0] == "herdr" for call in log)
+    assert ["rex", "new", "feat/new-thing", "--cwd", "/tmp/checkouts/feature one", "--json"] in log
+    assert [
+        "rex", "split", "-s", "session:new", "-b", "block:root", "--split=right",
+        "--cwd", "/tmp/checkouts/feature one", "--focus=false", "--interactive", "--json",
+        "--", "direnv", "exec", ".", "pi", "--model", "anthropic/claude", "--thinking", "high",
+        "--", prompt,
+    ] in log
+    assert not any(call[:2] == ["rex", "focus"] or call[:2] == ["rex", "do"] for call in log)
+
+    # Rex: --focus focuses the block and selects the session.
+    result, log = run_with(rex_env, ["feature-one", "--focus", "-p", "hello"])
+    assert result.returncode == 0, result.stderr
+    assert log.index(["rex", "focus", "-s", "session:new", "block:pi"]) < log.index(
+        ["rex", "do", "session.select", "session_id=session:new"]
+    )
+
+    # Rex: failed session.select warns without failing the run.
+    result, log = run_with(rex_env, ["feature-one", "--focus", "-p", "hello"], FAIL_SELECT="1")
+    assert result.returncode == 0, result.stderr
+    assert "Could not switch Rex client" in result.stderr
+
+    # Rex: existing session with matching label is reused and split in its active window.
+    result, log = run_with(rex_env, ["feature-one"], EXISTING_REX_SESSION="feature-one")
+    assert result.returncode == 0, result.stderr
+    assert not any(call[:2] == ["rex", "new"] for call in log)
+    assert [
+        "rex", "split", "-s", "session:existing", "-b", "block:active", "--split=right",
+        "--cwd", "/tmp/checkouts/feature one", "--focus=false", "--interactive", "--json",
+        "--", "direnv", "exec", ".", "pi",
+    ] in log
+
+    # Rex: detects mux from REX_BLOCK even without TERM_PROGRAM.
+    result, log = run_with(dict(base_env, REX_BLOCK="block:0"), ["feature-one"])
+    assert result.returncode == 0, result.stderr
+    assert any(call[0] == "rex" for call in log)
+
+    # Rex: failure modes.
+    result, log = run_with(rex_env, ["feature-one"], FAIL_WT="1")
+    assert result.returncode != 0
+    assert not any(call[0] == "rex" for call in log)
+
+    result, log = run_with(rex_env, ["feature-one", "--focus"], FAIL_START="1")
+    assert result.returncode != 0
+    assert not any(call[:2] == ["rex", "focus"] for call in log)
+
+print("PASS: herdr and rex creation, mux detection, base selection, pane layout, prompt delivery, existing branches, argument validation and failures")

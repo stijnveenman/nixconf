@@ -5,7 +5,7 @@ pub type Res<T> = Result<T, String>;
 
 pub const EFFORTS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-/// Start a pi agent in a new worktree and herdr pane.
+/// Start a pi agent in a new worktree and multiplexer pane.
 ///
 /// Without arguments, prompts for them interactively.
 #[derive(Parser)]

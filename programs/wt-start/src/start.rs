@@ -89,7 +89,10 @@ fn ok(cmd: &str, args: &[&str], pass_stderr: bool) -> Res<String> {
 fn need(text: &str, what: &str, path: &[&str]) -> Res<String> {
     let mut v: Option<Value> = serde_json::from_str(text).ok();
     for key in path {
-        v = v.and_then(|v| v.get(*key).cloned());
+        v = v.and_then(|v| match key.parse::<usize>() {
+            Ok(i) if v.is_array() => v.get(i).cloned(),
+            _ => v.get(*key).cloned(),
+        });
     }
     match v {
         Some(Value::String(s)) if !s.is_empty() => Ok(s),
@@ -97,12 +100,40 @@ fn need(text: &str, what: &str, path: &[&str]) -> Res<String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mux {
+    Herdr,
+    Rex,
+}
+
+fn env_non_empty(name: &str) -> bool {
+    env::var_os(name).is_some_and(|v| !v.is_empty())
+}
+
+fn detect_mux() -> Res<Mux> {
+    match env::var("TERM_PROGRAM").ok().as_deref() {
+        Some("rex") => return Ok(Mux::Rex),
+        Some("herdr") => return Ok(Mux::Herdr),
+        _ => {}
+    }
+    if env_non_empty("REX_BLOCK") || env_non_empty("REX_SESSION") {
+        return Ok(Mux::Rex);
+    }
+    if ["HERDR_ENV", "HERDR_PANE_ID", "HERDR_ACTIVE_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_SOCKET_PATH"]
+        .iter()
+        .any(|k| env_non_empty(k))
+    {
+        return Ok(Mux::Herdr);
+    }
+    Err("cannot detect terminal multiplexer: neither Herdr nor Rex environment is set".into())
+}
+
 fn info(message: &str) {
     eprintln!("{message}");
 }
 
-pub fn start(o: Options) -> Res<()> {
-    let mut prompt_file = o.prompt_file;
+pub fn start(mut o: Options) -> Res<()> {
+    let mut prompt_file = o.prompt_file.take();
     if let Some(dir) = &o.working_dir {
         if !dir.is_dir() {
             return Err(format!("working directory does not exist: {}", dir.display()));
@@ -113,7 +144,7 @@ pub fn start(o: Options) -> Res<()> {
         }
         env::set_current_dir(dir).map_err(|e| e.to_string())?;
     }
-    let mut prompt = o.prompt.unwrap_or_default();
+    let mut prompt = o.prompt.take().unwrap_or_default();
     if o.fix {
         let fix = "fix the pr's failed ci checks, push to the upstream, and disable auto-merge if enabled";
         // --prompt adds steering after the fixed instructions.
@@ -157,11 +188,17 @@ pub fn start(o: Options) -> Res<()> {
         info(&format!("Using branch {branch}."));
     }
     ok("git", &["check-ref-format", "--branch", &branch], false)?;
+    let mux = detect_mux()?;
 
-    // Resolve repository identity from cwd, never from whichever workspace is focused.
-    let cwd = env::current_dir().map_err(|e| e.to_string())?;
-    let listed = ok("herdr", &["worktree", "list", "--cwd", &cwd.to_string_lossy()], false)?;
-    let repo_root = need(&listed, "repo root", &["result", "source", "repo_root"])?;
+    // Resolve repository identity from cwd before creating the worktree when using Herdr.
+    let repo_root = match mux {
+        Mux::Herdr => {
+            let cwd = env::current_dir().map_err(|e| e.to_string())?;
+            let listed = ok("herdr", &["worktree", "list", "--cwd", &cwd.to_string_lossy()], false)?;
+            Some(need(&listed, "repo root", &["result", "source", "repo_root"])?)
+        }
+        Mux::Rex => None,
+    };
 
     let mut args: Vec<String> = ["switch", "--no-cd", "--format=json"].map(String::from).into();
     let target;
@@ -184,11 +221,18 @@ pub fn start(o: Options) -> Res<()> {
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let checkout = need(&wt_in_shell(&refs)?, "worktree path", &["path"])?;
 
+    match mux {
+        Mux::Herdr => start_herdr(&o, repo_root.as_deref().unwrap(), &branch, &checkout, &prompt),
+        Mux::Rex => start_rex(&o, &branch, &checkout, &prompt),
+    }
+}
+
+fn start_herdr(o: &Options, repo_root: &str, branch: &str, checkout: &str, prompt: &str) -> Res<()> {
     // Opening via the primary checkout nests the workspace under the correct repo,
     // including when this command was invoked inside another linked worktree.
     let opened = ok(
         "herdr",
-        &["worktree", "open", "--cwd", &repo_root, "--path", &checkout, "--label", &branch, "--no-focus"],
+        &["worktree", "open", "--cwd", repo_root, "--path", checkout, "--label", branch, "--no-focus"],
         false,
     )?;
     let workspace = need(&opened, "workspace id", &["result", "workspace", "workspace_id"])?;
@@ -197,7 +241,7 @@ pub fn start(o: Options) -> Res<()> {
     // Always use a new pane: an existing workspace may have a busy root terminal.
     let split = ok(
         "herdr",
-        &["pane", "split", &root_pane, "--direction", "right", "--cwd", &checkout, "--no-focus"],
+        &["pane", "split", &root_pane, "--direction", "right", "--cwd", checkout, "--no-focus"],
         false,
     )?;
     let pane = need(&split, "pane id", &["result", "pane", "pane_id"])?;
@@ -272,7 +316,7 @@ pub fn start(o: Options) -> Res<()> {
         // stalled submission: Herdr cannot prove that a timed-out prompt was lost.
         let r = run(
             "herdr",
-            &["agent", "prompt", &name, &prompt, "--wait", "--until", "working", "--timeout", "15000"],
+            &["agent", "prompt", &name, prompt, "--wait", "--until", "working", "--timeout", "15000"],
             false,
         )?;
         if !r.ok {
@@ -282,5 +326,119 @@ pub fn start(o: Options) -> Res<()> {
         }
     }
     println!("Started {name} in {checkout} (workspace {workspace}, pane {pane})");
+    Ok(())
+}
+
+fn find_rex_session(label: &str) -> Res<Option<String>> {
+    let listed = ok("rex", &["ls", "--json"], false)?;
+    let v: Value = serde_json::from_str(&listed).unwrap_or(Value::Null);
+    let found = v["sessions"]
+        .as_array()
+        .and_then(|sessions| sessions.iter().find(|s| s["label"].as_str() == Some(label)))
+        .and_then(|s| s["session_id"].as_str())
+        .filter(|id| !id.is_empty())
+        .map(String::from);
+    Ok(found)
+}
+
+fn rex_anchor_block(session: &str) -> Res<Option<String>> {
+    let inspected = ok("rex", &["session", "inspect", session, "--json"], false)?;
+    let v: Value = serde_json::from_str(&inspected).unwrap_or(Value::Null);
+    let active = v["active_window_id"].as_str();
+    let block = v["windows"]
+        .as_array()
+        .and_then(|ws| {
+            ws.iter()
+                .find(|w| active.is_some() && w["window_id"].as_str() == active)
+                .or_else(|| ws.first())
+        })
+        .and_then(|w| w["focused_block_id"].as_str())
+        .filter(|b| !b.is_empty())
+        .map(String::from);
+    Ok(block)
+}
+
+fn start_rex(o: &Options, branch: &str, checkout: &str, prompt: &str) -> Res<()> {
+    let mut cmd: Vec<&str> = vec!["--", "direnv", "exec", ".", "pi"];
+    if let Some(model) = &o.model {
+        cmd.extend(["--model", model]);
+    }
+    if let Some(effort) = &o.effort {
+        cmd.extend(["--thinking", effort]);
+    }
+    if !prompt.is_empty() {
+        cmd.extend(["--", prompt]);
+    }
+
+    let (session, block) = if let Some(session) = find_rex_session(branch)? {
+        if let Some(anchor) = rex_anchor_block(&session)? {
+            let mut args = vec![
+                "split",
+                "-s",
+                &session,
+                "-b",
+                &anchor,
+                "--split=right",
+                "--cwd",
+                checkout,
+                "--focus=false",
+                "--interactive",
+                "--json",
+            ];
+            args.extend(&cmd);
+            let split = ok("rex", &args, false)?;
+            let block = need(&split, "block id", &["block_ids", "0"])?;
+            (session, block)
+        } else {
+            let mut args = vec![
+                "window",
+                "new",
+                "-s",
+                &session,
+                "--cwd",
+                checkout,
+                "--focus=false",
+                "--interactive",
+                "--json",
+            ];
+            args.extend(&cmd);
+            let win = ok("rex", &args, false)?;
+            let block = need(&win, "block id", &["block_ids", "0"])?;
+            (session, block)
+        }
+    } else {
+        let created = ok("rex", &["new", branch, "--cwd", checkout, "--json"], false)?;
+        let session = need(&created, "session id", &["session_id"])?;
+        let root_block = need(&created, "root block", &["initial_windows", "0", "block_ids", "0"])?;
+        let mut args = vec![
+            "split",
+            "-s",
+            &session,
+            "-b",
+            &root_block,
+            "--split=right",
+            "--cwd",
+            checkout,
+            "--focus=false",
+            "--interactive",
+            "--json",
+        ];
+        args.extend(&cmd);
+        let split = ok("rex", &args, false)?;
+        let block = need(&split, "block id", &["block_ids", "0"])?;
+        (session, block)
+    };
+
+    if o.focus {
+        ok("rex", &["focus", "-s", &session, &block], false)?;
+        let select_arg = format!("session_id={session}");
+        let r = run("rex", &["do", "session.select", &select_arg], false)?;
+        if !r.ok {
+            eprint!("{}", r.stderr);
+            info(&format!("Could not switch Rex client to session {session}."));
+        }
+    }
+
+    println!("Started pi in {checkout} (session {session}, block {block})");
     Ok(())
 }
