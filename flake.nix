@@ -35,8 +35,8 @@
       url = "github:gotgenes/pi-packages";
       flake = false;
     };
-    smart-splits = {
-      url = "github:mrjones2014/smart-splits.nvim/0ab2e4928dc867dfea3ff1da186e69f289d8a532";
+    smart-splits-backend-herdr = {
+      url = "github:adriankarlen/smart-splits-backend-herdr";
       flake = false;
     };
   };

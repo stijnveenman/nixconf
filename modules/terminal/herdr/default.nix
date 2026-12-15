@@ -12,7 +12,7 @@ in {
     ...
   }: let
     herdr = inputs.herdr.packages.${pkgs.stdenv.hostPlatform.system}.default;
-    plugins = [inputs.smart-splits.outPath];
+    plugins = [inputs.smart-splits-backend-herdr.outPath];
     toml = pkgs.formats.toml {};
     popupSize = "80%";
 
@@ -52,10 +52,10 @@ in {
         navigate_pane_up = "ctrl+k";
         navigate_pane_down = "ctrl+j";
         command = [
-          (action "ctrl+h" "smart-splits.nvim.left" "Navigate left")
-          (action "ctrl+j" "smart-splits.nvim.down" "Navigate down")
-          (action "ctrl+k" "smart-splits.nvim.up" "Navigate up")
-          (action "ctrl+l" "smart-splits.nvim.right" "Navigate right")
+          (action "ctrl+h" "smart-splits-backend-herdr.left" "Navigate left")
+          (action "ctrl+j" "smart-splits-backend-herdr.down" "Navigate down")
+          (action "ctrl+k" "smart-splits-backend-herdr.up" "Navigate up")
+          (action "ctrl+l" "smart-splits-backend-herdr.right" "Navigate right")
           {
             key = "ctrl+g";
             type = "popup";

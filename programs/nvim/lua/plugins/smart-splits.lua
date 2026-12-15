@@ -1,13 +1,25 @@
 return {
   "mrjones2014/smart-splits.nvim",
   lazy = false,
+  dependencies = {
+    {
+      "adriankarlen/smart-splits-backend-herdr",
+      main = "smart-splits-backend-herdr",
+      opts = {},
+    },
+  },
   opts = {
-    at_edge = function(ctx)
-      if vim.env.REX_BLOCK == nil then
-        return
-      end
-      vim.system({ "rex", "do", "focus_direction", "direction=" .. ctx.direction })
-    end,
+    mux = {
+      backend = "smart-splits-backend-herdr",
+    },
+    move = {
+      at_edge = function(ctx)
+        if vim.env.REX_BLOCK == nil then
+          return
+        end
+        vim.system({ "rex", "do", "focus_direction", "direction=" .. ctx.direction })
+      end,
+    },
   },
   keys = {
     { "<C-h>", function() require("smart-splits").move_cursor_left() end, desc = "Move to left split/pane" },

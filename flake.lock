@@ -418,7 +418,7 @@
         "pi": "pi",
         "pi-packages": "pi-packages",
         "pi-web-access": "pi-web-access",
-        "smart-splits": "smart-splits"
+        "smart-splits-backend-herdr": "smart-splits-backend-herdr"
       }
     },
     "rust-overlay": {
@@ -442,20 +442,19 @@
         "type": "github"
       }
     },
-    "smart-splits": {
+    "smart-splits-backend-herdr": {
       "flake": false,
       "locked": {
-        "lastModified": 1787962429,
-        "narHash": "sha256-bll6wUkGrk3xJfNXR1Hvpb9s0B7vAQQoesBJZgYmfgg=",
-        "owner": "mrjones2014",
-        "repo": "smart-splits.nvim",
-        "rev": "0ab2e4928dc867dfea3ff1da186e69f289d8a532",
+        "lastModified": 1792408883,
+        "narHash": "sha256-dLWDAWvWvLT4pZepKj4f38pQGoQjo9UpQkCiAUeBkdU=",
+        "owner": "adriankarlen",
+        "repo": "smart-splits-backend-herdr",
+        "rev": "da1e50ae7bec7a7c2781aaf5a531eff350bdab20",
         "type": "github"
       },
       "original": {
-        "owner": "mrjones2014",
-        "repo": "smart-splits.nvim",
-        "rev": "0ab2e4928dc867dfea3ff1da186e69f289d8a532",
+        "owner": "adriankarlen",
+        "repo": "smart-splits-backend-herdr",
         "type": "github"
       }
     },
