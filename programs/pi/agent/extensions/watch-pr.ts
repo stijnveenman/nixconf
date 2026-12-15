@@ -67,10 +67,6 @@ type Thread = {
   comments: Comment[];
 };
 
-type CopilotIssue =
-  | { kind: "thread"; thread: Thread }
-  | { kind: "general"; comment: Comment };
-
 type CopilotResolutionReason = "WONT_FIX" | "INVALID";
 
 type CopilotDecision =
@@ -228,14 +224,6 @@ function isCopilotAuthor(author: string): boolean {
 
 function isCopilotThread(t: Thread): boolean {
   return t.comments.some((c) => isCopilotAuthor(c.author));
-}
-
-function isCopilotReviewOverview(c: Comment): boolean {
-  return /^## Pull request overview\b/i.test(c.body) || /\bCopilot reviewed \d+ out of \d+ changed files\b/i.test(c.body);
-}
-
-function issueComments(issue: CopilotIssue): Comment[] {
-  return issue.kind === "thread" ? issue.thread.comments : [issue.comment];
 }
 
 type Watch = {
@@ -582,12 +570,12 @@ export default function (pi: ExtensionAPI) {
 
   async function triageCopilotIssue(
     w: Watch,
-    issue: CopilotIssue,
+    thread: Thread,
     index: number,
     total: number,
   ): Promise<CopilotDecision | null> {
-    const comments = issueComments(issue);
-    const location = issue.kind === "thread" ? formatThreadLocation(issue.thread) : "PR comment";
+    const comments = thread.comments;
+    const location = formatThreadLocation(thread);
     const url = comments[0]?.url;
     const bodyMarkdown =
       comments.length === 1
@@ -748,7 +736,7 @@ export default function (pi: ExtensionAPI) {
             addWrappedWithPrefix(" ", header);
             lines.push("");
 
-            const previewLines = issue.kind === "thread" ? renderDiffPreview(issue.thread, renderWidth, theme) : [];
+            const previewLines = renderDiffPreview(thread, renderWidth, theme);
             const markdownLines = [...markdown.render(renderWidth)];
             const allBodyLines = previewLines.length > 0 ? [...previewLines, "", ...markdownLines] : markdownLines;
             const maxScroll = Math.max(0, allBodyLines.length - MAX_ISSUE_BODY_LINES);
@@ -771,7 +759,7 @@ export default function (pi: ExtensionAPI) {
               const isSteering = opt.action === "fix-with-steering";
               const prefix = selected ? theme.fg("accent", "> ") : "  ";
               const color = selected || (isSteering && editMode) ? "accent" : "text";
-              const showHint = opt.hint && issue.kind === "thread";
+              const showHint = Boolean(opt.hint);
               const label =
                 theme.fg(color, `${i + 1}. ${opt.label}${isSteering && editMode ? " ✎" : ""}`) +
                 (showHint ? theme.fg("dim", ` (${opt.hint})`) : "");
@@ -888,16 +876,10 @@ export default function (pi: ExtensionAPI) {
 
     const copilotThreads = newThreads.filter(isCopilotThread);
     const otherThreads = newThreads.filter((t) => !isCopilotThread(t));
-    const copilotReviewOverviews = newGeneral.filter((c) => isCopilotAuthor(c.author) && isCopilotReviewOverview(c));
-    const copilotGeneral = newGeneral.filter((c) => isCopilotAuthor(c.author) && !isCopilotReviewOverview(c));
+    const copilotGeneral = newGeneral.filter((c) => isCopilotAuthor(c.author));
     const otherGeneral = newGeneral.filter((c) => !isCopilotAuthor(c.author));
 
-    const copilotIssues: CopilotIssue[] = [
-      ...copilotThreads.map((thread): CopilotIssue => ({ kind: "thread", thread })),
-      ...copilotGeneral.map((comment): CopilotIssue => ({ kind: "general", comment })),
-    ];
-
-    for (const c of copilotReviewOverviews) w.seenComments.add(c.id);
+    for (const c of copilotGeneral) w.seenComments.add(c.id);
 
     const failed = checks.filter((c) => c.bucket === "fail" && !w.seenChecks.has(`${c.name}|${c.link}`));
     w.checks = checks;
@@ -912,7 +894,7 @@ export default function (pi: ExtensionAPI) {
       failed.length === 0 &&
       otherThreads.length === 0 &&
       otherGeneral.length === 0 &&
-      copilotIssues.length === 0 &&
+      copilotThreads.length === 0 &&
       !newConflict
     ) {
       return;
@@ -928,34 +910,34 @@ export default function (pi: ExtensionAPI) {
     // Bail out if cancelled or the user started something meanwhile.
     if (!isActive(w) || !w.ctx.isIdle() || promptInFlight || triaging) return;
 
-    const acceptedCopilotIssues: Array<{ issue: CopilotIssue; steering?: string }> = [];
+    const acceptedCopilotIssues: Array<{ thread: Thread; steering?: string }> = [];
     let resolvedCopilotCount = 0;
 
-    if (copilotIssues.length > 0) {
+    if (copilotThreads.length > 0) {
       if (w.ctx.mode !== "tui") {
         w.ctx.ui.notify(
-          `PR #${w.number}: ${copilotIssues.length} Copilot issue${copilotIssues.length === 1 ? "" : "s"} require interactive triage`,
+          `PR #${w.number}: ${copilotThreads.length} Copilot issue${copilotThreads.length === 1 ? "" : "s"} require interactive triage`,
           "warning",
         );
-        for (const issue of copilotIssues) {
-          for (const c of issueComments(issue)) w.seenComments.add(c.id);
+        for (const thread of copilotThreads) {
+          for (const c of thread.comments) w.seenComments.add(c.id);
         }
       } else {
         triaging = true;
         try {
-          for (let i = 0; i < copilotIssues.length; i++) {
+          for (let i = 0; i < copilotThreads.length; i++) {
             if (!isActive(w)) return;
-            const issue = copilotIssues[i]!;
-            w.activity = `triaging Copilot issue ${i + 1}/${copilotIssues.length}…`;
-            const decision = await triageCopilotIssue(w, issue, i, copilotIssues.length);
+            const thread = copilotThreads[i]!;
+            w.activity = `triaging Copilot issue ${i + 1}/${copilotThreads.length}…`;
+            const decision = await triageCopilotIssue(w, thread, i, copilotThreads.length);
             w.lastActivityAt = Date.now();
             if (!isActive(w)) return;
 
             if (!decision) {
-              for (let j = i; j < copilotIssues.length; j++) {
-                for (const c of issueComments(copilotIssues[j]!)) w.seenComments.add(c.id);
+              for (let j = i; j < copilotThreads.length; j++) {
+                for (const c of copilotThreads[j]!.comments) w.seenComments.add(c.id);
               }
-              const remaining = copilotIssues.length - i;
+              const remaining = copilotThreads.length - i;
               w.ctx.ui.notify(
                 `Skipped ${remaining} remaining Copilot issue${remaining === 1 ? "" : "s"} on PR #${w.number}`,
                 "info",
@@ -963,29 +945,27 @@ export default function (pi: ExtensionAPI) {
               break;
             }
 
-            for (const c of issueComments(issue)) w.seenComments.add(c.id);
+            for (const c of thread.comments) w.seenComments.add(c.id);
 
             if (decision.action === "fix") {
-              acceptedCopilotIssues.push({ issue });
+              acceptedCopilotIssues.push({ thread });
             } else if (decision.action === "fix-with-steering") {
-              acceptedCopilotIssues.push({ issue, steering: decision.steering });
+              acceptedCopilotIssues.push({ thread, steering: decision.steering });
             } else {
               const reason: CopilotResolutionReason = decision.action === "wont-fix" ? "WONT_FIX" : "INVALID";
               const label = decision.action === "wont-fix" ? "Won't fix" : "Incorrect";
-              if (issue.kind === "thread") {
-                w.activity = `resolving Copilot thread (${label})…`;
-                try {
-                  await resolveCopilotThread(w, issue.thread.id, reason);
-                  resolvedCopilotCount++;
-                  if (w.unresolvedThreads !== undefined && w.unresolvedThreads > 0) {
-                    w.unresolvedThreads--;
-                  }
-                } catch (error) {
-                  w.ctx.ui.notify(
-                    `Failed to resolve Copilot thread on PR #${w.number}: ${(error as Error).message}`,
-                    "error",
-                  );
+              w.activity = `resolving Copilot thread (${label})…`;
+              try {
+                await resolveCopilotThread(w, thread.id, reason);
+                resolvedCopilotCount++;
+                if (w.unresolvedThreads !== undefined && w.unresolvedThreads > 0) {
+                  w.unresolvedThreads--;
                 }
+              } catch (error) {
+                w.ctx.ui.notify(
+                  `Failed to resolve Copilot thread on PR #${w.number}: ${(error as Error).message}`,
+                  "error",
+                );
               }
             }
           }
@@ -1045,12 +1025,9 @@ export default function (pi: ExtensionAPI) {
       );
     }
     if (acceptedCopilotIssues.length > 0) {
-      const formatted = acceptedCopilotIssues.map(({ issue, steering }, idx) => {
-        const heading =
-          issue.kind === "thread"
-            ? `### Issue ${idx + 1}: ${issue.thread.path ?? "(file)"}${issue.thread.line ? `:${issue.thread.line}` : ""}`
-            : `### Issue ${idx + 1}: PR comment`;
-        const body = issueComments(issue).map(formatComment).join("\n\n");
+      const formatted = acceptedCopilotIssues.map(({ thread, steering }, idx) => {
+        const heading = `### Issue ${idx + 1}: ${thread.path ?? "(file)"}${thread.line ? `:${thread.line}` : ""}`;
+        const body = thread.comments.map(formatComment).join("\n\n");
         const steeringBlock = steering ? `\n\n**User steering:** ${steering}` : "";
         return `${heading}\n\n${body}${steeringBlock}`;
       });
