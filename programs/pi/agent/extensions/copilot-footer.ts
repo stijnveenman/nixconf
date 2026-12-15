@@ -351,11 +351,8 @@ export default function (pi: ExtensionAPI) {
             statsParts.push(`CH${usageTotals.latestCacheHitRate.toFixed(1)}%`);
           }
 
-          const usingSubscription = model
-            ? model.provider === "kimi-coding" || activeCtx.modelRegistry.isUsingOAuth(model)
-            : false;
-          if (usageTotals.cost || usingSubscription) {
-            statsParts.push(`$${usageTotals.cost.toFixed(3)}${usingSubscription ? " (sub)" : ""}`);
+          if (usageTotals.cost) {
+            statsParts.push(`$${usageTotals.cost.toFixed(3)}`);
           }
 
           const contextWindow = contextUsage?.contextWindow ?? model?.contextWindow ?? 0;
@@ -371,9 +368,9 @@ export default function (pi: ExtensionAPI) {
               ? `?/${formatTokens(contextWindow)}${autoIndicator}`
               : `${contextPercent}%/${formatTokens(contextWindow)}${autoIndicator}`;
           const contextPercentStr =
-            contextPercentValue > 90
+            contextPercentValue > 75
               ? theme.fg("error", contextPercentDisplay)
-              : contextPercentValue > 70
+              : contextPercentValue > 50
                 ? theme.fg("warning", contextPercentDisplay)
                 : contextPercentDisplay;
           statsParts.push(contextPercentStr);
