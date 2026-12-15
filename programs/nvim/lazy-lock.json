@@ -29,6 +29,7 @@
   "opencode.nvim": { "branch": "main", "commit": "84eabfbe65a44f452ee302fe360cea9fd9939f31" },
   "persistence.nvim": { "branch": "main", "commit": "b20b2a7887bd39c1a356980b45e03250f3dce49c" },
   "plenary.nvim": { "branch": "master", "commit": "74b06c6c75e4eeb3108ec01852001636d85a932b" },
+  "rex-luals": { "branch": "main", "commit": "894647a7b0910baf7b28a7ed607b72776947dd0b" },
   "rustaceanvim": { "branch": "main", "commit": "34343f34d33f84bde42be24415f43f872a2b371b" },
   "smart-splits-backend-herdr": { "branch": "main", "commit": "da1e50ae7bec7a7c2781aaf5a531eff350bdab20" },
   "smart-splits.nvim": { "branch": "master", "commit": "6bca1b7ce2760d43e1cb0dc1d546184b4b67d373" },
