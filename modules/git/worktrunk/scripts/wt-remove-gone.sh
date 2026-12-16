@@ -25,7 +25,7 @@ done
 
 # Linked worktrees on a branch, with the current worktree last so removing it
 # happens after every other removal.
-branches=$("$wt" list --format=json | "$jq" -r '
+branches=$("$wt" list --minimal --format=json | "$jq" -r '
   [.items[] | select(.worktree != null and .worktree.main == false and .branch != null)]
   | sort_by(.worktree.current)
   | .[].branch
