@@ -20,6 +20,11 @@
       ${builtins.readFile ./scripts/wt-remove.sh}
     '';
 
+    wtRemoveRex = pkgs.writeShellScript "wt-remove-rex" ''
+      jq=${lib.escapeShellArg jq}
+      ${builtins.readFile ./scripts/wt-remove-rex.sh}
+    '';
+
     wtSafeRemove = pkgs.writeShellScript "wt-safe-remove" ''
       wt=${lib.escapeShellArg wt}
       git=${lib.escapeShellArg git}
@@ -60,6 +65,7 @@
       xdg.configFile."worktrunk/config.toml".source = (pkgs.formats.toml {}).generate "worktrunk-config.toml" {
         worktree-path = config.my.worktrunk.worktreePath;
         post-remove.herdr = "${wtRemove} {{ worktree_path }}";
+        post-remove.rex = "${wtRemoveRex} {{ worktree_path }} {{ branch }}";
         aliases.remove-gone = "${wtRemoveGone} {{ args }}";
       };
     };
