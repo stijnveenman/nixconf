@@ -50,6 +50,8 @@ in {
       NIX_PATH = "nixpkgs=${inputs.nixpkgs}";
       RUSH_PARALLELISM = "60%";
       PC_HIDE_DISABLED_PROC = "1";
+      # macOS Application Firewall (state 2) drops connections to our own Tailscale IP.
+      LAVISH_AXI_HOST = "127.0.0.1";
     };
 
     # Local user bins (e.g. twg, used by the /handoff command) on PATH.
