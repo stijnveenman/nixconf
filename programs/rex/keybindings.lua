@@ -89,8 +89,6 @@ focus_unless_nvim("ctrl+j", "down")
 focus_unless_nvim("ctrl+k", "up")
 focus_unless_nvim("ctrl+l", "right")
 
-rex.bind("shift+cmd+p", "client.palette.toggle")
-
 -- popups
 local home = os.getenv("HOME")
 
