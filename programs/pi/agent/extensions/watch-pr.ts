@@ -3,7 +3,7 @@
  * review comments, and prompt the agent to fix them. Also exposed to the agent
  * as the `watch_pr` tool.
  *
- * - Polls only while the agent is idle.
+ * - Streams PR events via `gh event listen` when available, falling back to polling; only acts while the agent is idle.
  * - Failing CI logs are summarised by a cheap model before prompting.
  * - Stops after idleTimeoutMinutes (default 60) without activity (new failures/comments, pending checks, agent work).
  * - Any user prompt or Escape cancels the watch.
@@ -20,8 +20,10 @@
  *   }
  */
 
+import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import type { ExtensionAPI, ExtensionContext, Theme, ThemeBg } from "@earendil-works/pi-coding-agent";
 import {
   CONFIG_DIR_NAME,
@@ -226,6 +228,8 @@ function isCopilotThread(t: Thread): boolean {
   return t.comments.some((c) => isCopilotAuthor(c.author));
 }
 
+type StreamState = "connecting" | "streaming" | "polling";
+
 type Watch = {
   number: number;
   title: string;
@@ -237,6 +241,12 @@ type Watch = {
   ctx: ExtensionContext;
   abort: AbortController;
   timer?: ReturnType<typeof setTimeout>;
+  streamState: StreamState;
+  streamProc?: ChildProcess;
+  debounceTimer?: ReturnType<typeof setTimeout>;
+  startupTimer?: ReturnType<typeof setTimeout>;
+  idleTimer?: ReturnType<typeof setInterval>;
+  pendingRefresh: boolean;
   polling: boolean;
   seenComments: Set<string>;
   seenChecks: Set<string>;
@@ -253,6 +263,17 @@ type Watch = {
   nextPollAt?: number;
   lastActivityAt: number;
 };
+
+const STREAM_EVENTS = [
+  "com.github.pull_request.review.submitted.v1",
+  "com.github.pull_request.state.changed.v1",
+  "com.github.pull_request.head.changed.v1",
+  "com.github.pull_request.merge_conflict.v1",
+  "com.github.pull_request.check_suite.status.changed.v1",
+].join(",");
+const STREAM_STARTUP_TIMEOUT_MS = 10_000;
+const STREAM_DEBOUNCE_MS = 300;
+const IDLE_CHECK_INTERVAL_MS = 30_000;
 
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -368,11 +389,39 @@ export default function (pi: ExtensionAPI) {
   const isActive = (w: Watch) => watches.get(w.number) === w;
   const widgetKey = (w: Watch) => `${WIDGET}-${w.number}`;
 
+  function clearStreamTimers(w: Watch) {
+    if (w.debounceTimer) {
+      clearTimeout(w.debounceTimer);
+      w.debounceTimer = undefined;
+    }
+    if (w.startupTimer) {
+      clearTimeout(w.startupTimer);
+      w.startupTimer = undefined;
+    }
+    if (w.idleTimer) {
+      clearInterval(w.idleTimer);
+      w.idleTimer = undefined;
+    }
+  }
+
+  function stopStream(w: Watch) {
+    clearStreamTimers(w);
+    if (w.streamProc) {
+      const proc = w.streamProc;
+      w.streamProc = undefined;
+      proc.kill("SIGTERM");
+    }
+  }
+
   function stop(w: Watch, reason?: string) {
     if (!isActive(w)) return;
     watches.delete(w.number);
     w.abort.abort();
-    if (w.timer) clearTimeout(w.timer);
+    if (w.timer) {
+      clearTimeout(w.timer);
+      w.timer = undefined;
+    }
+    stopStream(w);
     w.unsubscribeInput();
     w.ctx.ui.setWidget(widgetKey(w), undefined);
     if (reason) w.ctx.ui.notify(`Stopped watching PR #${w.number}: ${reason}`, "info");
@@ -393,10 +442,11 @@ export default function (pi: ExtensionAPI) {
       const sep = theme.fg("dim", " · ");
       const spin = () => theme.fg("accent", SPINNER[frame]!);
 
-      function status(): string {
+      function status(): string | undefined {
         if (w.activity) return w.activity;
-        if (w.polling) return "polling…";
+        if (w.streamState === "polling" && w.polling) return "polling…";
         if (!w.ctx.isIdle()) return w.fixing ? "agent fixing…" : "paused while agent works";
+        if (w.streamState !== "polling") return undefined;
         if (w.nextPollAt && w.nextPollAt - Date.now() >= 1000) return `next poll in ${formatDuration(w.nextPollAt - Date.now())}`;
         return "polling…";
       }
@@ -455,18 +505,32 @@ export default function (pi: ExtensionAPI) {
           const checks = checksRow();
           const comments = commentsRow();
           const approval = approvalRow();
+          const statusText = status();
+          const rows: Array<{ text: string; sub?: string[] }> = [
+            { text: `${checks.icon} ${theme.bold("Checks")}   ${checks.text}`, sub: checks.sub },
+            { text: `${comments.icon} ${theme.bold("Comments")} ${comments.text}` },
+            { text: `${approval.icon} ${theme.bold("Approval")} ${approval.text}` },
+          ];
+          if (w.conflicting) {
+            rows.push({ text: `${theme.fg("error", "✗")} ${theme.bold("Conflicts")} ${theme.fg("error", "merge conflicts")}` });
+          }
+          if (statusText) {
+            rows.push({ text: `${busy() ? spin() : theme.fg("dim", "◦")} ${theme.fg("muted", statusText)}` });
+          }
           const lines = [
             theme.fg("accent", "● ") +
               theme.fg("accent", theme.bold("Watching PR ")) + hyperlink(theme.fg("accent", theme.bold(`#${w.number}`)), w.url) +
               " " + theme.fg("muted", w.title) +
               " " + theme.fg("dim", `${w.owner}/${w.repo}`) + sep + theme.fg("muted", elapsed),
-            `${tree("├─")} ${checks.icon} ${theme.bold("Checks")}   ${checks.text}`,
-            ...checks.sub.map((s) => `${tree("│")}     ${tree("⎿")} ${theme.fg("muted", s)}`),
-            `${tree("├─")} ${comments.icon} ${theme.bold("Comments")} ${comments.text}`,
-            `${tree("├─")} ${approval.icon} ${theme.bold("Approval")} ${approval.text}`,
-            ...(w.conflicting ? [`${tree("├─")} ${theme.fg("error", "✗")} ${theme.bold("Conflicts")} ${theme.fg("error", "merge conflicts")}`] : []),
-            `${tree("└─")} ${busy() ? spin() : theme.fg("dim", "◦")} ${theme.fg("muted", status())}`,
           ];
+          for (let i = 0; i < rows.length; i++) {
+            const row = rows[i]!;
+            const isLast = i === rows.length - 1;
+            lines.push(`${tree(isLast ? "└─" : "├─")} ${row.text}`);
+            for (const s of row.sub ?? []) {
+              lines.push(`${tree(isLast ? " " : "│")}     ${tree("⎿")} ${theme.fg("muted", s)}`);
+            }
+          }
           if (w.error) lines.push(`     ${tree("⎿")} ${theme.fg("error", w.error)}`);
           return lines.map((line) => truncateToWidth(line, width));
         },
@@ -1053,6 +1117,142 @@ export default function (pi: ExtensionAPI) {
     pi.sendUserMessage(parts.join("\n\n"));
   }
 
+  function flushPendingRefreshes() {
+    for (const w of watches.values()) {
+      if (w.streamState === "streaming" && w.pendingRefresh) {
+        triggerRefresh(w, 0);
+      }
+    }
+  }
+
+  async function runRefresh(w: Watch) {
+    if (!isActive(w)) return;
+    if (!w.ctx.isIdle() || w.ctx.hasPendingMessages() || promptInFlight || triaging || w.polling) {
+      w.pendingRefresh = true;
+      return;
+    }
+    w.pendingRefresh = false;
+    w.polling = true;
+    w.fixing = false;
+    try {
+      await poll(w);
+      w.error = undefined;
+    } catch (error) {
+      if (isActive(w) && !w.abort.signal.aborted) {
+        w.error = `poll failed: ${(error as Error).message.split("\n")[0]}`;
+      }
+    } finally {
+      w.polling = false;
+      if (isActive(w) && !promptInFlight && !triaging) {
+        flushPendingRefreshes();
+      }
+    }
+  }
+
+  function triggerRefresh(w: Watch, delayMs = STREAM_DEBOUNCE_MS) {
+    if (!isActive(w) || w.streamState !== "streaming") return;
+    w.pendingRefresh = true;
+    if (!w.ctx.isIdle() || w.ctx.hasPendingMessages() || promptInFlight || triaging || w.polling) return;
+    if (w.debounceTimer) clearTimeout(w.debounceTimer);
+    w.debounceTimer = setTimeout(() => {
+      w.debounceTimer = undefined;
+      void runRefresh(w);
+    }, delayMs);
+  }
+
+  function fallbackToPolling(w: Watch) {
+    if (!isActive(w) || w.abort.signal.aborted || w.streamState === "polling") return;
+    const hadInitialPoll = w.checks !== undefined;
+    w.streamState = "polling";
+    stopStream(w);
+    schedule(w, hadInitialPoll ? readSettings(w.ctx).intervalSeconds * 1000 : 0);
+  }
+
+  function startStream(w: Watch) {
+    if (!w.url.startsWith("https://github.com/")) {
+      fallbackToPolling(w);
+      return;
+    }
+
+    let proc: ChildProcess;
+    try {
+      proc = spawn(
+        "gh",
+        ["event", "listen", "--resource", w.url, "--follow", "--event", STREAM_EVENTS],
+        { cwd: w.ctx.cwd, stdio: ["ignore", "pipe", "pipe"] },
+      );
+    } catch {
+      fallbackToPolling(w);
+      return;
+    }
+    w.streamProc = proc;
+
+    w.startupTimer = setTimeout(() => {
+      if (isActive(w) && w.streamState === "connecting") {
+        fallbackToPolling(w);
+      }
+    }, STREAM_STARTUP_TIMEOUT_MS);
+
+    if (proc.stderr) {
+      createInterface({ input: proc.stderr }).on("line", (line) => {
+        if (!isActive(w) || w.streamProc !== proc) return;
+        if (line.includes("Listening for events")) {
+          if (w.startupTimer) {
+            clearTimeout(w.startupTimer);
+            w.startupTimer = undefined;
+          }
+          if (w.streamState !== "streaming") {
+            w.streamState = "streaming";
+            w.idleTimer = setInterval(() => {
+              if (!isActive(w) || w.streamState !== "streaming") return;
+              if (
+                !w.ctx.isIdle() ||
+                w.ctx.hasPendingMessages() ||
+                triaging ||
+                w.checks?.some((c) => c.bucket === "pending")
+              ) {
+                w.lastActivityAt = Date.now();
+              }
+              const timeoutMinutes = readSettings(w.ctx).idleTimeoutMinutes;
+              if (Date.now() - w.lastActivityAt >= timeoutMinutes * 60_000) {
+                stop(w, `no activity for ${formatDuration(timeoutMinutes * 60_000)}`);
+                return;
+              }
+              if (
+                w.pendingRefresh &&
+                w.ctx.isIdle() &&
+                !w.ctx.hasPendingMessages() &&
+                !promptInFlight &&
+                !triaging &&
+                !w.polling
+              ) {
+                triggerRefresh(w, 0);
+              }
+            }, IDLE_CHECK_INTERVAL_MS);
+          }
+          triggerRefresh(w, 0);
+        }
+      });
+    }
+
+    if (proc.stdout) {
+      createInterface({ input: proc.stdout }).on("line", (line) => {
+        if (!isActive(w) || w.streamProc !== proc) return;
+        if (!line.trim()) return;
+        w.lastActivityAt = Date.now();
+        triggerRefresh(w, STREAM_DEBOUNCE_MS);
+      });
+    }
+
+    proc.on("error", () => {
+      if (w.streamProc === proc) fallbackToPolling(w);
+    });
+
+    proc.on("close", () => {
+      if (w.streamProc === proc) fallbackToPolling(w);
+    });
+  }
+
   function schedule(w: Watch, delayMs: number) {
     if (!isActive(w)) return;
     w.nextPollAt = Date.now() + delayMs;
@@ -1065,18 +1265,7 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       if (w.ctx.isIdle() && !w.ctx.hasPendingMessages() && !promptInFlight && !triaging && !w.polling) {
-        w.polling = true;
-        w.fixing = false;
-        try {
-          await poll(w);
-          w.error = undefined;
-        } catch (error) {
-          if (isActive(w) && !w.abort.signal.aborted) {
-            w.error = `poll failed: ${(error as Error).message.split("\n")[0]}`;
-          }
-        } finally {
-          w.polling = false;
-        }
+        await runRefresh(w);
       }
       schedule(w, readSettings(w.ctx).intervalSeconds * 1000);
     }, delayMs);
@@ -1110,6 +1299,8 @@ export default function (pi: ExtensionAPI) {
       startedAt: new Date().toISOString(),
       ctx,
       abort: new AbortController(),
+      streamState: "connecting",
+      pendingRefresh: false,
       polling: false,
       seenComments: new Set(),
       seenChecks: new Set(),
@@ -1147,7 +1338,7 @@ export default function (pi: ExtensionAPI) {
       }
       watches.set(w.number, w);
       installWidget(w);
-      schedule(w, 0);
+      startStream(w);
     }
     const ok = results.some((r) => r.ok);
     const level = ok ? (results.every((r) => r.ok) ? "info" : "warning") : results[0]!.level;
@@ -1198,6 +1389,11 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("agent_start", async () => {
     promptInFlight = false;
+  });
+
+  pi.on("agent_settled", async () => {
+    for (const w of watches.values()) w.fixing = false;
+    flushPendingRefreshes();
   });
 
   pi.on("tool_call", async (event) => {
