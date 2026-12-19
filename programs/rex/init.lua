@@ -1,5 +1,6 @@
 require("defaults-off")
 require("defaults-on")
+require("resume")
 require("actions.new_session")
 require("actions.cycle_tab")
 require("actions.focus_direction")
