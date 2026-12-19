@@ -16,8 +16,8 @@ bind("shift+d", "session.close")
 
 -- tabs
 bind("c", "client.tab.new")
-bind("n", "session.next")
-bind("p", "session.previous")
+bind("n", "cycle_tab", { delta = 1 })
+bind("p", "cycle_tab", { delta = -1 })
 bind("shift+t", "client.tab.rename")
 bind("shift+x", "client.tab.close")
 for i = 1, 9 do
@@ -62,16 +62,6 @@ rex.bind("resize/enter", "client.mode.exit")
 
 -- direct ctrl+hjkl pane navigation. Keys go to Rex before the terminal, so
 -- nvim keeps them (smart-splits calls `rex do focus_direction` at its edge).
-rex.action{
-  name = "focus_direction",
-  title = "Focus Pane in Direction",
-  args = { direction = "string" },
-  run = function(ctx, args)
-    local _, err = rex.session.focus_direction{ direction = args.direction }
-    if err ~= nil then error(err, 0) end
-  end,
-}
-
 local function focus_unless_nvim(key, direction)
   rex.bind(key, function(ctx)
     local r = rex.block.call(terminal, "process", { block_id = ctx.block_id })
@@ -90,39 +80,6 @@ focus_unless_nvim("ctrl+k", "up")
 focus_unless_nvim("ctrl+l", "right")
 
 -- popups
-local home = os.getenv("HOME")
-
-local function cwd_of(ctx)
-  local r = rex.block.call(terminal, "pwd", { block_id = ctx.block_id })
-  local pwd = r and r.pwd
-  if not pwd then return nil end
-  pwd = pwd:gsub("^file://[^/]*", "")
-  return (pwd:gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end))
-end
-
-local function popup(name, title, command)
-  rex.action{
-    name = name,
-    title = title,
-    run = function(ctx)
-      local _, err = rex.session.new_layer{
-        bounds = { 0.1, 0.1, 0.8, 0.8 },
-        focus = true,
-        layout = rex.layout.block{
-          flavor = terminal .. ".shell",
-          options = { command = command, shell = "none", cwd = cwd_of(ctx) },
-        },
-      }
-      if err ~= nil then error(err, 0) end
-    end,
-  }
-end
-
-popup("lazygit_popup", "lazygit", { home .. "/.nix-profile/bin/lazygit" })
-popup("gh_dash_popup", "gh dash", { home .. "/.nix-profile/bin/gh-dash" })
-popup("wt_start_popup", "wt start", { home .. "/.nix-profile/bin/wt-start" })
-popup("temp_shell_popup", "temp shell", { home .. "/.nix-profile/bin/zsh" })
-
 bind("shift+g", "wt_start_popup")
 rex.bind("ctrl+g", "lazygit_popup")
 rex.bind("ctrl+-", "gh_dash_popup")

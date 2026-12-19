@@ -1,4 +1,7 @@
 require("defaults-off")
 require("defaults-on")
 require("actions.new_session")
+require("actions.cycle_tab")
+require("actions.focus_direction")
+require("actions.popups")
 require("keybindings")
