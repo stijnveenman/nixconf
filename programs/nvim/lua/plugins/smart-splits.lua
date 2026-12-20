@@ -11,6 +11,7 @@ return {
   opts = {
     mux = {
       backend = "smart-splits-backend-herdr",
+      warn_if_unusable = false,
     },
     move = {
       at_edge = function(ctx)
