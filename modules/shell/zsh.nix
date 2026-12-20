@@ -2,9 +2,17 @@
   flake.modules.homeManager.zsh = {pkgs, ...}: {
     home.file.".hushlogin".text = "";
 
+    programs.readline = {
+      enable = true;
+      variables.bell-style = "none";
+    };
+
     programs.zsh = {
       enable = true;
       enableCompletion = true;
+      initContent = ''
+        unsetopt BEEP
+      '';
       plugins = [
         {
           name = "zsh-nix-shell";
