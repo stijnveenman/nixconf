@@ -22,9 +22,14 @@
         default = null;
         example = "ssh-ed25519 AAAA...";
         description = ''
-          Public half of ~/.ssh/id_ed25519. When set, commits are signed with
+          Public half of `sshSigningKeyPath`. When set, commits are signed with
           that SSH key and the key is trusted in git's allowed_signers file.
         '';
+      };
+      sshSigningKeyPath = lib.mkOption {
+        type = lib.types.str;
+        default = "${config.home.homeDirectory}/.ssh/id_ed25519";
+        description = "Path to the SSH private key used for signing commits.";
       };
     };
 
@@ -55,7 +60,7 @@
         programs.git = {
           signing = {
             format = "ssh";
-            key = lib.mkForce "${config.home.homeDirectory}/.ssh/id_ed25519";
+            key = lib.mkForce cfg.sshSigningKeyPath;
           };
           settings.gpg.ssh = {
             program = lib.getExe' pkgs.openssh "ssh-keygen";
