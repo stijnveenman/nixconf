@@ -54,8 +54,12 @@ in {
       LAVISH_AXI_HOST = "127.0.0.1";
     };
 
-    # Local user bins (e.g. twg, used by the /handoff command) on PATH.
-    home.sessionPath = ["$HOME/.local/bin"];
+    # Local user bins (e.g. twg, used by the /handoff command) and Nix profile
+    # bins on PATH for non-interactive login shells (e.g. Rex popup commands).
+    home.sessionPath = [
+      "$HOME/.local/bin"
+      "$HOME/.nix-profile/bin"
+    ];
 
     home.packages = [
       pkgs._1password-cli
