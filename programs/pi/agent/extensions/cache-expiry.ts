@@ -7,7 +7,7 @@ import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-wor
 
 const DEFAULT_CACHE_TTL_MS = 5 * 60 * 1000;
 const POLL_INTERVAL_MS = 15_000;
-const MIN_CONTEXT_PERCENT = 25;
+const MIN_REBILL_COST = 0.15;
 const WIDGET_KEY = "cache-expiry";
 const NEW_SESSION_CMD = "cache-expiry-new-session";
 
@@ -71,14 +71,16 @@ function estimateRebillCost(ctx: ExtensionContext): { tokens: number; cost: numb
   return { tokens, cost: total };
 }
 
-function getExpiredMinutes(ctx: ExtensionContext): number | undefined {
-  const percent = ctx.getContextUsage()?.percent;
-  if (percent == null || percent <= MIN_CONTEXT_PERCENT) return undefined;
+function getExpiryInfo(
+  ctx: ExtensionContext,
+): { minutes: number; estimate: { tokens: number; cost: number } } | undefined {
+  const estimate = estimateRebillCost(ctx);
+  if (!estimate || estimate.cost < MIN_REBILL_COST) return undefined;
   const lastTimestamp = getLastCacheTimestamp(ctx.sessionManager.getBranch());
   if (lastTimestamp === undefined) return undefined;
   const idleMs = Date.now() - lastTimestamp;
   if (idleMs < getCacheTtlMs(ctx)) return undefined;
-  return Math.floor(idleMs / 60_000);
+  return { minutes: Math.floor(idleMs / 60_000), estimate };
 }
 
 export default function (pi: ExtensionAPI) {
@@ -115,12 +117,12 @@ export default function (pi: ExtensionAPI) {
       ctx.ui.setWidget(WIDGET_KEY, undefined);
       return;
     }
-    const minutes = getExpiredMinutes(ctx);
-    if (minutes === undefined) {
+    const expiry = getExpiryInfo(ctx);
+    if (!expiry) {
       ctx.ui.setWidget(WIDGET_KEY, undefined);
       return;
     }
-    ctx.ui.setWidget(WIDGET_KEY, [ctx.ui.theme.fg("warning", `cache expired (${minutes} min)`)]);
+    ctx.ui.setWidget(WIDGET_KEY, [ctx.ui.theme.fg("warning", `cache expired (${expiry.minutes} min)`)]);
   };
 
   const startTimer = (ctx: ExtensionContext) => {
@@ -156,15 +158,12 @@ export default function (pi: ExtensionAPI) {
     if (!ctx.hasUI || event.source !== "interactive" || event.streamingBehavior) {
       return { action: "continue" };
     }
-    const minutes = getExpiredMinutes(ctx);
-    if (minutes === undefined) {
+    const expiry = getExpiryInfo(ctx);
+    if (!expiry) {
       return { action: "continue" };
     }
-    const estimate = estimateRebillCost(ctx);
-    const estimateText =
-      estimate && estimate.cost > 0
-        ? ` · est. re-bill ~${formatCost(estimate.cost)} (${formatTokens(estimate.tokens)} tokens)`
-        : "";
+    const { minutes, estimate } = expiry;
+    const estimateText = ` · est. re-bill ~${formatCost(estimate.cost)} (${formatTokens(estimate.tokens)} tokens)`;
     const choice = await ctx.ui.select(
       `Prompt cache likely expired (${minutes} min${estimateText})`,
       ["Send anyway", "Start new session", "Cancel"],
