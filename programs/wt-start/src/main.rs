@@ -54,7 +54,7 @@ fn main() {
     };
     if let Err(e) = result {
         eprintln!("wt start: {e}");
-        if popup.is_some() {
+        if popup.is_some() || std::env::var_os("WT_START_POPUP").is_some_and(|v| !v.is_empty()) {
             // The popup closes with this process: keep the error readable.
             eprint!("\nPress enter to close.");
             let _ = std::io::stdin().read_line(&mut String::new());
