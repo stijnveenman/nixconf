@@ -33,6 +33,11 @@ elif name == "rex":
                 "label": os.environ["EXISTING_REX_SESSION"],
             })
         print(json.dumps({"sessions": sessions}))
+    elif args == ["session", "inspect", "--json"]:
+        if os.environ.get("NO_CURRENT_REX_SESSION"):
+            print("ambiguous session", file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps({"session_id": "session:current"}))
     elif args[:2] == ["session", "inspect"]:
         print(json.dumps({
             "session_id": args[2],
@@ -42,6 +47,11 @@ elif name == "rex":
                 {"window_id": "window:2", "focused_block_id": "block:active"},
             ],
         }))
+    elif args[:2] == ["session", "move"]:
+        if os.environ.get("FAIL_MOVE"):
+            print("cannot move session", file=sys.stderr)
+            sys.exit(1)
+        print("{}")
     elif args[:1] == ["new"]:
         print(json.dumps({
             "session_id": "session:new",
@@ -237,6 +247,9 @@ with tempfile.TemporaryDirectory(prefix="wt-start-test-") as temp:
     assert result.returncode == 0, result.stderr
     assert not any(call[0] == "herdr" for call in log)
     assert ["rex", "new", "feat/new-thing", "--cwd", "/tmp/checkouts/feature one", "--json"] in log
+    assert log.index(["rex", "new", "feat/new-thing", "--cwd", "/tmp/checkouts/feature one", "--json"]) < log.index(
+        ["rex", "session", "move", "session:new", "--after", "session:current"]
+    )
     assert [
         "rex", "split", "-s", "session:new", "-b", "block:root", "--split=right",
         "--cwd", "/tmp/checkouts/feature one", "--focus=false", "--interactive", "--json",
@@ -244,6 +257,16 @@ with tempfile.TemporaryDirectory(prefix="wt-start-test-") as temp:
         "--", prompt,
     ] in log
     assert not any(call[:2] == ["rex", "focus"] or call[:2] == ["rex", "do"] for call in log)
+
+    # Rex: skips moving when the current session cannot be determined.
+    result, log = run_with(rex_env, ["feature-one"], NO_CURRENT_REX_SESSION="1")
+    assert result.returncode == 0, result.stderr
+    assert not any(call[:3] == ["rex", "session", "move"] for call in log)
+
+    # Rex: failed session move warns without failing the run.
+    result, log = run_with(rex_env, ["feature-one"], FAIL_MOVE="1")
+    assert result.returncode == 0, result.stderr
+    assert "Could not move Rex session" in result.stderr
 
     # Rex: --focus focuses the block and selects the session.
     result, log = run_with(rex_env, ["feature-one", "--focus", "-p", "hello"])
@@ -261,6 +284,7 @@ with tempfile.TemporaryDirectory(prefix="wt-start-test-") as temp:
     result, log = run_with(rex_env, ["feature-one"], EXISTING_REX_SESSION="feature-one")
     assert result.returncode == 0, result.stderr
     assert not any(call[:2] == ["rex", "new"] for call in log)
+    assert not any(call[:3] == ["rex", "session", "move"] for call in log)
     assert [
         "rex", "split", "-s", "session:existing", "-b", "block:active", "--split=right",
         "--cwd", "/tmp/checkouts/feature one", "--focus=false", "--interactive", "--json",

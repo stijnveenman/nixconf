@@ -329,6 +329,14 @@ fn start_herdr(o: &Options, repo_root: &str, branch: &str, checkout: &str, promp
     Ok(())
 }
 
+fn current_rex_session() -> Option<String> {
+    let r = run("rex", &["session", "inspect", "--json"], false).ok()?;
+    if !r.ok {
+        return None;
+    }
+    need(&r.stdout, "session id", &["session_id"]).ok()
+}
+
 fn find_rex_session(label: &str) -> Res<Option<String>> {
     let listed = ok("rex", &["ls", "--json"], false)?;
     let v: Value = serde_json::from_str(&listed).unwrap_or(Value::Null);
@@ -407,8 +415,16 @@ fn start_rex(o: &Options, branch: &str, checkout: &str, prompt: &str) -> Res<()>
             (session, block)
         }
     } else {
+        let current = current_rex_session();
         let created = ok("rex", &["new", branch, "--cwd", checkout, "--json"], false)?;
         let session = need(&created, "session id", &["session_id"])?;
+        if let Some(current) = current.filter(|c| c != &session) {
+            let r = run("rex", &["session", "move", &session, "--after", &current], false)?;
+            if !r.ok {
+                eprint!("{}", r.stderr);
+                info(&format!("Could not move Rex session {session} after {current}."));
+            }
+        }
         let root_block = need(&created, "root block", &["initial_windows", "0", "block_ids", "0"])?;
         let mut args = vec![
             "split",
