@@ -1,6 +1,6 @@
 {
   "lastChangelogVersion": "1.10.0",
-  "theme": "system",
+  "theme": "dark",
   "defaultProvider": "github-copilot",
   "defaultModel": "gemini-4-neon",
   "hideThinkingBlock": true,
@@ -13,7 +13,7 @@
   "defaultTools": [
     "+codemode"
   ],
-  "editorPaddingX": 0,
+  "editorPaddingX": 1,
   "terminal": {
     "showTerminalProgress": true
   },
@@ -33,5 +33,6 @@
     "github-copilot/gemini-4-neon"
   ],
   "tuiMode": "fullscreen",
-  "packages": []
+  "packages": [],
+  "showHardwareCursor": false
 }
