@@ -230,6 +230,66 @@ function isCopilotThread(t: Thread): boolean {
 
 type StreamState = "connecting" | "streaming" | "polling";
 
+type ProgramStatusState = "idle" | "working" | "blocked" | "done" | "error" | "clear";
+type ProgramStatusKind = "permission" | "question" | "auth";
+type ProgramStatusReport = {
+  state: ProgramStatusState;
+  id: string;
+  kind?: ProgramStatusKind;
+  progress?: number;
+  title?: string;
+  message?: string;
+};
+
+const MAX_STATUS_TITLE_BYTES = 192;
+const MAX_STATUS_MESSAGE_BYTES = 2048;
+
+function truncateUtf8(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  let bytes = 0;
+  let end = 0;
+  for (const char of text) {
+    const size = Buffer.byteLength(char, "utf8");
+    if (bytes + size > maxBytes) break;
+    bytes += size;
+    end += char.length;
+  }
+  return text.slice(0, end);
+}
+
+function sanitizeStatusText(text: string, maxBytes: number): string {
+  return truncateUtf8(text.replace(/[\x00-\x1f\x7f-\x9f]/g, " ").trim(), maxBytes);
+}
+
+function formatProgramStatusReport(report: ProgramStatusReport): string {
+  const pairs = [`state=${report.state}`, `id=${report.id}`];
+  if (report.state === "blocked" && report.kind) {
+    pairs.push(`kind=${report.kind}`);
+  }
+  if ((report.state === "working" || report.state === "blocked") && report.progress !== undefined) {
+    const p = Math.max(0, Math.min(100, Math.round(report.progress)));
+    pairs.push(`progress=${p}`);
+  }
+  if (report.state !== "clear") {
+    if (report.title) {
+      const title = sanitizeStatusText(report.title, MAX_STATUS_TITLE_BYTES);
+      if (title) pairs.push(`title=${Buffer.from(title, "utf8").toString("base64")}`);
+    }
+    if (report.message) {
+      const msg = sanitizeStatusText(report.message, MAX_STATUS_MESSAGE_BYTES);
+      if (msg) pairs.push(`msg=${Buffer.from(msg, "utf8").toString("base64")}`);
+    }
+  }
+  return `\x1b]7501;${pairs.join(":")}\x1b\\`;
+}
+
+function canEmitProgramStatus(ctx: ExtensionContext): boolean {
+  if (ctx.mode !== "tui" || !process.stdout.isTTY) return false;
+  if (process.env.PI_PROGRAM_STATUS === "0") return false;
+  if (process.env.PI_PROGRAM_STATUS !== "1" && (process.env.TMUX || process.env.STY)) return false;
+  return true;
+}
+
 type Watch = {
   number: number;
   title: string;
@@ -262,6 +322,10 @@ type Watch = {
   error?: string;
   nextPollAt?: number;
   lastActivityAt: number;
+  // Program status (OSC 7501) state
+  blockedMessage?: string;
+  programStatusState?: ProgramStatusState;
+  lastProgramStatus?: string;
 };
 
 const STREAM_EVENTS = [
@@ -388,6 +452,86 @@ export default function (pi: ExtensionAPI) {
   let triaging = false;
   const isActive = (w: Watch) => watches.get(w.number) === w;
   const widgetKey = (w: Watch) => `${WIDGET}-${w.number}`;
+  const statusId = (w: Watch) => `${WIDGET}/${w.number}`;
+  const statusTitle = (w: Watch) => `PR #${w.number}`;
+
+  function writeProgramStatus(w: Watch, report: ProgramStatusReport) {
+    if (!canEmitProgramStatus(w.ctx)) return;
+    const encoded = formatProgramStatusReport(report);
+    if (encoded === w.lastProgramStatus) return;
+    w.lastProgramStatus = encoded;
+    w.programStatusState = report.state;
+    process.stdout.write(encoded);
+  }
+
+  function clearProgramStatus(w: Watch) {
+    writeProgramStatus(w, { state: "clear", id: statusId(w) });
+  }
+
+  function computeProgramStatus(w: Watch): ProgramStatusReport {
+    const id = statusId(w);
+    const title = statusTitle(w);
+
+    if (w.blockedMessage) {
+      return { state: "blocked", id, kind: "question", title, message: w.blockedMessage };
+    }
+    if (w.fixing) {
+      return { state: "working", id, title, message: `Fixing PR #${w.number}` };
+    }
+    if (w.checks === undefined || w.unresolvedThreads === undefined) {
+      return { state: "working", id, title, message: `Checking PR #${w.number}…` };
+    }
+
+    const total = w.checks.length;
+    const failing = w.checks.filter((c) => c.bucket === "fail" || c.bucket === "cancel").length;
+    const pending = w.checks.filter((c) => c.bucket === "pending").length;
+    const passed = w.checks.filter((c) => c.bucket === "pass").length;
+
+    if (pending > 0) {
+      const completed = total - pending;
+      const progress = total > 0 ? Math.min(99, Math.round((completed / total) * 100)) : undefined;
+      return {
+        state: "working",
+        id,
+        title,
+        progress,
+        message: `${pending} check${pending === 1 ? "" : "s"} pending`,
+      };
+    }
+
+    if (total > 0 && failing === 0 && w.unresolvedThreads === 0 && !w.conflicting) {
+      return {
+        state: "done",
+        id,
+        title,
+        message: `Checks green (${passed} passed), no unresolved comments`,
+      };
+    }
+
+    if (w.conflicting) {
+      return { state: "error", id, title, message: "Merge conflicts" };
+    }
+
+    if (failing > 0) {
+      return { state: "error", id, title, message: `${failing} failing check${failing === 1 ? "" : "s"}` };
+    }
+
+    if (w.unresolvedThreads > 0) {
+      return {
+        state: "idle",
+        id,
+        title,
+        message: `${w.unresolvedThreads} unresolved thread${w.unresolvedThreads === 1 ? "" : "s"}`,
+      };
+    }
+
+    return { state: "working", id, title, message: "Waiting for checks" };
+  }
+
+  function syncProgramStatus(w: Watch) {
+    if (!isActive(w)) return;
+    writeProgramStatus(w, computeProgramStatus(w));
+  }
 
   function clearStreamTimers(w: Watch) {
     if (w.debounceTimer) {
@@ -413,7 +557,7 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  function stop(w: Watch, reason?: string) {
+  function stop(w: Watch, reason?: string, options?: { keepDone?: boolean }) {
     if (!isActive(w)) return;
     watches.delete(w.number);
     w.abort.abort();
@@ -424,6 +568,9 @@ export default function (pi: ExtensionAPI) {
     stopStream(w);
     w.unsubscribeInput();
     w.ctx.ui.setWidget(widgetKey(w), undefined);
+    if (!(options?.keepDone && w.programStatusState === "done")) {
+      clearProgramStatus(w);
+    }
     if (reason) w.ctx.ui.notify(`Stopped watching PR #${w.number}: ${reason}`, "info");
   }
 
@@ -925,7 +1072,17 @@ export default function (pi: ExtensionAPI) {
     if (!isActive(w)) return;
 
     if (comments.state !== "OPEN") {
-      stop(w, `PR is ${comments.state.toLowerCase()}`);
+      if (comments.state === "MERGED") {
+        writeProgramStatus(w, {
+          state: "done",
+          id: statusId(w),
+          title: statusTitle(w),
+          message: `PR #${w.number} merged`,
+        });
+        stop(w, `PR is ${comments.state.toLowerCase()}`, { keepDone: true });
+      } else {
+        stop(w, `PR is ${comments.state.toLowerCase()}`);
+      }
       return;
     }
 
@@ -961,6 +1118,7 @@ export default function (pi: ExtensionAPI) {
       copilotThreads.length === 0 &&
       !newConflict
     ) {
+      syncProgramStatus(w);
       return;
     }
 
@@ -993,6 +1151,8 @@ export default function (pi: ExtensionAPI) {
             if (!isActive(w)) return;
             const thread = copilotThreads[i]!;
             w.activity = `triaging Copilot issue ${i + 1}/${copilotThreads.length}…`;
+            w.blockedMessage = `Copilot issue ${i + 1}/${copilotThreads.length} on PR #${w.number}`;
+            syncProgramStatus(w);
             const decision = await triageCopilotIssue(w, thread, i, copilotThreads.length);
             w.lastActivityAt = Date.now();
             if (!isActive(w)) return;
@@ -1041,7 +1201,9 @@ export default function (pi: ExtensionAPI) {
         } finally {
           triaging = false;
           w.activity = undefined;
+          w.blockedMessage = undefined;
           w.lastActivityAt = Date.now();
+          syncProgramStatus(w);
         }
       }
     }
@@ -1062,14 +1224,18 @@ export default function (pi: ExtensionAPI) {
       newConflict;
 
     if (!hasAgentWork) {
+      syncProgramStatus(w);
       if (pendingResolutions.length > 0) {
         void Promise.all(pendingResolutions).then((results) => {
           const resolved = results.filter(Boolean).length;
-          if (resolved > 0 && isActive(w)) {
-            w.ctx.ui.notify(
-              `Resolved ${resolved} Copilot issue${resolved === 1 ? "" : "s"} on PR #${w.number}`,
-              "info",
-            );
+          if (isActive(w)) {
+            syncProgramStatus(w);
+            if (resolved > 0) {
+              w.ctx.ui.notify(
+                `Resolved ${resolved} Copilot issue${resolved === 1 ? "" : "s"} on PR #${w.number}`,
+                "info",
+              );
+            }
           }
         });
       }
@@ -1114,6 +1280,7 @@ export default function (pi: ExtensionAPI) {
 
     w.fixing = true;
     promptInFlight = true;
+    syncProgramStatus(w);
     pi.sendUserMessage(parts.join("\n\n"));
   }
 
@@ -1143,8 +1310,11 @@ export default function (pi: ExtensionAPI) {
       }
     } finally {
       w.polling = false;
-      if (isActive(w) && !promptInFlight && !triaging) {
-        flushPendingRefreshes();
+      if (isActive(w)) {
+        syncProgramStatus(w);
+        if (!promptInFlight && !triaging) {
+          flushPendingRefreshes();
+        }
       }
     }
   }
@@ -1215,7 +1385,7 @@ export default function (pi: ExtensionAPI) {
               }
               const timeoutMinutes = readSettings(w.ctx).idleTimeoutMinutes;
               if (Date.now() - w.lastActivityAt >= timeoutMinutes * 60_000) {
-                stop(w, `no activity for ${formatDuration(timeoutMinutes * 60_000)}`);
+                stop(w, `no activity for ${formatDuration(timeoutMinutes * 60_000)}`, { keepDone: true });
                 return;
               }
               if (
@@ -1261,7 +1431,7 @@ export default function (pi: ExtensionAPI) {
       if (!w.ctx.isIdle() || w.ctx.hasPendingMessages() || triaging) w.lastActivityAt = Date.now();
       const timeoutMinutes = readSettings(w.ctx).idleTimeoutMinutes;
       if (Date.now() - w.lastActivityAt >= timeoutMinutes * 60_000) {
-        stop(w, `no activity for ${formatDuration(timeoutMinutes * 60_000)}`);
+        stop(w, `no activity for ${formatDuration(timeoutMinutes * 60_000)}`, { keepDone: true });
         return;
       }
       if (w.ctx.isIdle() && !w.ctx.hasPendingMessages() && !promptInFlight && !triaging && !w.polling) {
@@ -1338,6 +1508,7 @@ export default function (pi: ExtensionAPI) {
       }
       watches.set(w.number, w);
       installWidget(w);
+      syncProgramStatus(w);
       startStream(w);
     }
     const ok = results.some((r) => r.ok);
@@ -1392,7 +1563,10 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("agent_settled", async () => {
-    for (const w of watches.values()) w.fixing = false;
+    for (const w of watches.values()) {
+      w.fixing = false;
+      syncProgramStatus(w);
+    }
     flushPendingRefreshes();
   });
 
