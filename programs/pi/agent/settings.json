@@ -13,7 +13,7 @@
   "defaultTools": [
     "+codemode"
   ],
-  "editorPaddingX": 1,
+  "editorPaddingX": 0,
   "terminal": {
     "showTerminalProgress": true
   },
@@ -34,5 +34,5 @@
   ],
   "tuiMode": "fullscreen",
   "packages": [],
-  "showHardwareCursor": false
+  "showHardwareCursor": true
 }
