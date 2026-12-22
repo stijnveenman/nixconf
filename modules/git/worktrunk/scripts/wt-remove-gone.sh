@@ -1,20 +1,23 @@
 set -euo pipefail
 
 usage() {
-  printf 'usage: wt remove-gone [--force] [--foreground] [--dry]\n\n'
+  printf 'usage: wt remove-gone [--force] [--foreground] [--dry] [--yes]\n\n'
   printf 'Remove worktrees whose upstream branch was merged and deleted (gone).\n\n'
   printf '  -f, --force   remove dirty worktrees and delete unmerged branches\n'
   printf '  --foreground  block until each removal completes\n'
-  printf '  -n, --dry list worktrees that would be removed\n'
+  printf '  -n, --dry     list worktrees that would be removed\n'
+  printf '  -y, --yes     skip confirmation prompt\n'
 }
 
 opts=()
 dry_run=false
+assume_yes=false
 for arg in "$@"; do
   case $arg in
     -f | --force) opts+=(--force --force-delete) ;;
     --foreground) opts+=(--foreground) ;;
     -n | --dry) dry_run=true ;;
+    -y | --yes) assume_yes=true ;;
     -h | --help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
@@ -43,13 +46,35 @@ if [ "${#gone[@]}" -eq 0 ]; then
   exit 0
 fi
 
+if "$dry_run"; then
+  for branch in "${gone[@]}"; do
+    printf 'Would remove %s (upstream gone)\n' "$branch"
+  done
+  exit 0
+fi
+
+if ! "$assume_yes"; then
+  printf 'Worktrees to remove (upstream gone):\n'
+  for branch in "${gone[@]}"; do
+    printf '  %s\n' "$branch"
+  done
+  printf 'Remove %d worktree(s)? [y/N] ' "${#gone[@]}"
+  if ! IFS= read -r reply; then
+    printf '\nAborted.\n'
+    exit 1
+  fi
+  case $reply in
+    [yY] | [yY][eE][sS]) ;;
+    *)
+      printf 'Aborted.\n'
+      exit 0
+      ;;
+  esac
+fi
+
 status=0
 for branch in "${gone[@]}"; do
-  if "$dry_run"; then
-    printf 'Would remove %s (upstream gone)\n' "$branch"
-    continue
-  fi
   printf 'Removing %s (upstream gone)\n' "$branch"
-  "$wt" remove "${opts[@]}" "$branch" || status=1
+  "$wt" remove ${opts[@]+"${opts[@]}"} "$branch" || status=1
 done
 exit "$status"
