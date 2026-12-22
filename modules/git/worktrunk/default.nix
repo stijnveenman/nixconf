@@ -65,7 +65,7 @@
       xdg.configFile."worktrunk/config.toml".source = (pkgs.formats.toml {}).generate "worktrunk-config.toml" {
         worktree-path = config.my.worktrunk.worktreePath;
         post-remove.herdr = "${wtRemove} {{ worktree_path }}";
-        post-remove.rex = "${wtRemoveRex} {{ worktree_path }} {{ branch }}";
+        post-remove.rex = "${wtRemoveRex} {{ worktree_path }} {{ branch }} {{ repo }}";
         aliases.remove-gone = "${wtRemoveGone} {{ args }}";
       };
     };

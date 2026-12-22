@@ -190,7 +190,7 @@ pub fn start(mut o: Options) -> Res<()> {
     ok("git", &["check-ref-format", "--branch", &branch], false)?;
     let mux = detect_mux()?;
 
-    // Resolve repository identity from cwd before creating the worktree when using Herdr.
+    // Resolve repository identity from cwd before creating the worktree.
     let repo_root = match mux {
         Mux::Herdr => {
             let cwd = env::current_dir().map_err(|e| e.to_string())?;
@@ -198,6 +198,10 @@ pub fn start(mut o: Options) -> Res<()> {
             Some(need(&listed, "repo root", &["result", "source", "repo_root"])?)
         }
         Mux::Rex => None,
+    };
+    let repo_name = match mux {
+        Mux::Herdr => None,
+        Mux::Rex => Some(repo_name_from_git()?),
     };
 
     let mut args: Vec<String> = ["switch", "--no-cd", "--format=json"].map(String::from).into();
@@ -223,7 +227,7 @@ pub fn start(mut o: Options) -> Res<()> {
 
     match mux {
         Mux::Herdr => start_herdr(&o, repo_root.as_deref().unwrap(), &branch, &checkout, &prompt),
-        Mux::Rex => start_rex(&o, &branch, &checkout, &prompt),
+        Mux::Rex => start_rex(&o, repo_name.as_deref().unwrap(), &branch, &checkout, &prompt),
     }
 }
 
@@ -329,6 +333,31 @@ fn start_herdr(o: &Options, repo_root: &str, branch: &str, checkout: &str, promp
     Ok(())
 }
 
+fn repo_name_from_git() -> Res<String> {
+    let out = ok("git", &["rev-parse", "--path-format=absolute", "--git-common-dir"], false)?;
+    let path = std::path::Path::new(out.trim());
+    let repo_dir = if path.file_name().and_then(|n| n.to_str()) == Some(".git") {
+        path.parent().unwrap_or(path)
+    } else {
+        path
+    };
+    let name = repo_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.strip_suffix(".git").unwrap_or(s))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("cannot determine repository name from {}", path.display()))?;
+    Ok(name.to_string())
+}
+
+fn rex_tab_label(branch: &str) -> &str {
+    branch
+        .split_once('/')
+        .map(|(_, rest)| rest)
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(branch)
+}
+
 fn current_rex_session() -> Option<String> {
     let r = run("rex", &["session", "inspect", "--json"], false).ok()?;
     if !r.ok {
@@ -349,24 +378,20 @@ fn find_rex_session(label: &str) -> Res<Option<String>> {
     Ok(found)
 }
 
-fn rex_anchor_block(session: &str) -> Res<Option<String>> {
+fn rex_window_block(session: &str, label: &str) -> Res<Option<String>> {
     let inspected = ok("rex", &["session", "inspect", session, "--json"], false)?;
     let v: Value = serde_json::from_str(&inspected).unwrap_or(Value::Null);
-    let active = v["active_window_id"].as_str();
     let block = v["windows"]
         .as_array()
-        .and_then(|ws| {
-            ws.iter()
-                .find(|w| active.is_some() && w["window_id"].as_str() == active)
-                .or_else(|| ws.first())
-        })
+        .and_then(|ws| ws.iter().find(|w| w["label"].as_str() == Some(label)))
         .and_then(|w| w["focused_block_id"].as_str())
         .filter(|b| !b.is_empty())
         .map(String::from);
     Ok(block)
 }
 
-fn start_rex(o: &Options, branch: &str, checkout: &str, prompt: &str) -> Res<()> {
+fn start_rex(o: &Options, repo_name: &str, branch: &str, checkout: &str, prompt: &str) -> Res<()> {
+    let tab_label = rex_tab_label(branch);
     let mut cmd: Vec<&str> = vec!["--", "direnv", "exec", ".", "pi"];
     if let Some(model) = &o.model {
         cmd.extend(["--model", model]);
@@ -378,8 +403,8 @@ fn start_rex(o: &Options, branch: &str, checkout: &str, prompt: &str) -> Res<()>
         cmd.extend(["--", prompt]);
     }
 
-    let (session, block) = if let Some(session) = find_rex_session(branch)? {
-        if let Some(anchor) = rex_anchor_block(&session)? {
+    let (session, block) = if let Some(session) = find_rex_session(repo_name)? {
+        if let Some(anchor) = rex_window_block(&session, tab_label)? {
             let mut args = vec![
                 "split",
                 "-s",
@@ -398,11 +423,29 @@ fn start_rex(o: &Options, branch: &str, checkout: &str, prompt: &str) -> Res<()>
             let block = need(&split, "block id", &["block_ids", "0"])?;
             (session, block)
         } else {
+            let win = ok(
+                "rex",
+                &[
+                    "window",
+                    "new",
+                    "-s",
+                    &session,
+                    tab_label,
+                    "--cwd",
+                    checkout,
+                    "--focus=false",
+                    "--json",
+                ],
+                false,
+            )?;
+            let root_block = need(&win, "root block", &["block_ids", "0"])?;
             let mut args = vec![
-                "window",
-                "new",
+                "split",
                 "-s",
                 &session,
+                "-b",
+                &root_block,
+                "--split=right",
                 "--cwd",
                 checkout,
                 "--focus=false",
@@ -410,13 +453,17 @@ fn start_rex(o: &Options, branch: &str, checkout: &str, prompt: &str) -> Res<()>
                 "--json",
             ];
             args.extend(&cmd);
-            let win = ok("rex", &args, false)?;
-            let block = need(&win, "block id", &["block_ids", "0"])?;
+            let split = ok("rex", &args, false)?;
+            let block = need(&split, "block id", &["block_ids", "0"])?;
             (session, block)
         }
     } else {
         let current = current_rex_session();
-        let created = ok("rex", &["new", branch, "--cwd", checkout, "--json"], false)?;
+        let created = ok(
+            "rex",
+            &["new", repo_name, "--window", tab_label, "--cwd", checkout, "--json"],
+            false,
+        )?;
         let session = need(&created, "session id", &["session_id"])?;
         if let Some(current) = current.filter(|c| c != &session) {
             let r = run("rex", &["session", "move", &session, "--after", &current], false)?;

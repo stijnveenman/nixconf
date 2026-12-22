@@ -138,18 +138,22 @@ class RexRemoveHookTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.log = self.root / "calls"
         self.data = self.root / "sessions.json"
+        self.windows = self.root / "windows.json"
         self.rex = self.root / "rex"
         self.rex.write_text("""#!/bin/bash
 printf '%s\\n' "$*" >> "$CALLS"
 if [ "$1 $2 $3" = '--autostart=false ls --json' ]; then
   [ "${FAIL_LIST:-0}" = 0 ] || exit 1
   /bin/cat "$SESSIONS"
+elif [ "$1 $2 $3" = '--autostart=false session inspect' ]; then
+  /bin/cat "$WINDOWS"
 fi
 """)
         self.rex.chmod(0o755)
         self.env = os.environ | {
             "CALLS": str(self.log),
             "SESSIONS": str(self.data),
+            "WINDOWS": str(self.windows),
             "WT_REX_BIN": str(self.rex),
         }
         self.wrapper = self.root / "hook-rex"
@@ -160,33 +164,38 @@ fi
 
     def session_data(self):
         self.data.write_text(json.dumps({"sessions": [
-            {"session_id": "session:main", "label": "main"},
-            {"session_id": "session:feat", "label": "feat/demo"},
-            {"session_id": "session:other", "label": "feat/demo-other"},
+            {"session_id": "session:repo", "label": "repo"},
+            {"session_id": "session:other", "label": "other-repo"},
+        ]}))
+        self.windows.write_text(json.dumps({"windows": [
+            {"window_id": "window:main", "label": "main"},
+            {"window_id": "window:demo", "label": "demo"},
+            {"window_id": "window:other", "label": "demo-other"},
         ]}))
 
     def calls(self):
         return self.log.read_text().splitlines() if self.log.exists() else []
 
-    def run_hook(self, path, branch, **env):
+    def run_hook(self, path, branch, repo="repo", **env):
         return subprocess.run(
-            [self.wrapper, str(path), branch], env=self.env | env, capture_output=True
+            [self.wrapper, str(path), branch, repo], env=self.env | env, capture_output=True
         )
 
-    def test_exact_branch_session_only(self):
+    def test_exact_branch_tab_in_repo_session_only(self):
         path = self.root / "checkout"
         self.session_data()
-        self.assertEqual(self.run_hook(path, "feat/demo").returncode, 0)
+        self.assertEqual(self.run_hook(path, "feat/demo", "repo").returncode, 0)
         self.assertEqual(self.calls(), [
             "--autostart=false ls --json",
-            "--autostart=false session kill session:feat",
+            "--autostart=false session inspect session:repo --json",
+            "--autostart=false window close -s session:repo window:demo",
         ])
 
     def test_existing_checkout_is_left_alone(self):
         path = self.root / "checkout"
         path.mkdir()
         self.session_data()
-        result = self.run_hook(path, "feat/demo", WT_REX_REMOVE_TIMEOUT="1")
+        result = self.run_hook(path, "feat/demo", "repo", WT_REX_REMOVE_TIMEOUT="1")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"checkout still exists", result.stderr)
         self.assertEqual(self.calls(), [])
@@ -194,7 +203,7 @@ fi
     def test_server_not_running_exits_cleanly(self):
         path = self.root / "checkout"
         self.session_data()
-        self.assertEqual(self.run_hook(path, "feat/demo", FAIL_LIST="1").returncode, 0)
+        self.assertEqual(self.run_hook(path, "feat/demo", "repo", FAIL_LIST="1").returncode, 0)
         self.assertEqual(self.calls(), ["--autostart=false ls --json"])
 
     def test_worktrunk_post_remove_rex(self):
@@ -209,19 +218,20 @@ fi
         self.session_data()
         config = self.root / "config.toml"
         config.write_text(
-            f'[post-remove]\nrex = "{self.wrapper} {{{{ worktree_path }}}} {{{{ branch }}}}"\n'
+            f'[post-remove]\nrex = "{self.wrapper} {{{{ worktree_path }}}} {{{{ branch }}}} {{{{ repo }}}}"\n'
         )
         subprocess.run(
             ["wt", "--config", str(config), "-C", str(repo), "remove", "--foreground", "feat/demo"],
             check=True, env=self.env, capture_output=True,
         )
         deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and "--autostart=false session kill session:feat" not in self.calls():
+        while time.monotonic() < deadline and "--autostart=false window close -s session:repo window:demo" not in self.calls():
             time.sleep(0.05)
         self.assertFalse(checkout.exists())
         self.assertEqual(self.calls(), [
             "--autostart=false ls --json",
-            "--autostart=false session kill session:feat",
+            "--autostart=false session inspect session:repo --json",
+            "--autostart=false window close -s session:repo window:demo",
         ])
 
 

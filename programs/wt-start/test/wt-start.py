@@ -19,6 +19,8 @@ with open(os.environ["CALLS"], "a") as log:
 if name == "git":
     if args[0] == "show-ref":
         sys.exit(0 if os.environ.get("EXISTING") else 1)
+    if args[0] == "rev-parse":
+        print(os.environ.get("GIT_COMMON_DIR_MOCK", "/tmp/airport-control/.git"))
     sys.exit(0)
 if name == "wt":
     if os.environ.get("FAIL_WT"):
@@ -39,13 +41,19 @@ elif name == "rex":
             sys.exit(1)
         print(json.dumps({"session_id": "session:current"}))
     elif args[:2] == ["session", "inspect"]:
+        windows = [
+            {"window_id": "window:1", "label": "main", "focused_block_id": "block:old"},
+        ]
+        if os.environ.get("EXISTING_REX_WINDOW"):
+            windows.append({
+                "window_id": "window:2",
+                "label": os.environ["EXISTING_REX_WINDOW"],
+                "focused_block_id": "block:existing-tab",
+            })
         print(json.dumps({
             "session_id": args[2],
-            "active_window_id": "window:2",
-            "windows": [
-                {"window_id": "window:1", "focused_block_id": "block:old"},
-                {"window_id": "window:2", "focused_block_id": "block:active"},
-            ],
+            "active_window_id": windows[-1]["window_id"],
+            "windows": windows,
         }))
     elif args[:2] == ["session", "move"]:
         if os.environ.get("FAIL_MOVE"):
@@ -62,7 +70,7 @@ elif name == "rex":
             sys.exit(1)
         print(json.dumps({"block_ids": ["block:pi"]}))
     elif args[:2] == ["window", "new"]:
-        print(json.dumps({"window_id": "window:new", "block_ids": ["block:pi"]}))
+        print(json.dumps({"window_id": "window:new", "block_ids": ["block:win-root"]}))
     elif args[:2] == ["do", "session.select"] and os.environ.get("FAIL_SELECT"):
         print("remote control disabled", file=sys.stderr)
         sys.exit(1)
@@ -239,15 +247,21 @@ with tempfile.TemporaryDirectory(prefix="wt-start-test-") as temp:
     assert "cannot detect terminal multiplexer" in result.stderr
     assert not any(call[0] in ("wt", "herdr", "rex") for call in log)
 
-    # Rex: new session uses worktree/branch name without repo prefix and splits directly into direnv exec . pi.
+    # Rex: new repo session uses repo name and strips branch prefix for initial window label.
     result, log = run_with(
         rex_env,
         ["feat/new-thing", "--base", "origin/main", "-m", "anthropic/claude", "-e", "high", "-p", prompt],
     )
     assert result.returncode == 0, result.stderr
     assert not any(call[0] == "herdr" for call in log)
-    assert ["rex", "new", "feat/new-thing", "--cwd", "/tmp/checkouts/feature one", "--json"] in log
-    assert log.index(["rex", "new", "feat/new-thing", "--cwd", "/tmp/checkouts/feature one", "--json"]) < log.index(
+    assert [
+        "rex", "new", "airport-control", "--window", "new-thing",
+        "--cwd", "/tmp/checkouts/feature one", "--json",
+    ] in log
+    assert log.index([
+        "rex", "new", "airport-control", "--window", "new-thing",
+        "--cwd", "/tmp/checkouts/feature one", "--json",
+    ]) < log.index(
         ["rex", "session", "move", "session:new", "--after", "session:current"]
     )
     assert [
@@ -280,13 +294,35 @@ with tempfile.TemporaryDirectory(prefix="wt-start-test-") as temp:
     assert result.returncode == 0, result.stderr
     assert "Could not switch Rex client" in result.stderr
 
-    # Rex: existing session with matching label is reused and split in its active window.
-    result, log = run_with(rex_env, ["feature-one"], EXISTING_REX_SESSION="feature-one")
+    # Rex: existing repo session gets a new tab named after stripped branch, then splits pi.
+    result, log = run_with(
+        rex_env, ["feat/new-thing"], EXISTING_REX_SESSION="airport-control"
+    )
     assert result.returncode == 0, result.stderr
     assert not any(call[:2] == ["rex", "new"] for call in log)
     assert not any(call[:3] == ["rex", "session", "move"] for call in log)
     assert [
-        "rex", "split", "-s", "session:existing", "-b", "block:active", "--split=right",
+        "rex", "window", "new", "-s", "session:existing", "new-thing",
+        "--cwd", "/tmp/checkouts/feature one", "--focus=false", "--json",
+    ] in log
+    assert [
+        "rex", "split", "-s", "session:existing", "-b", "block:win-root", "--split=right",
+        "--cwd", "/tmp/checkouts/feature one", "--focus=false", "--interactive", "--json",
+        "--", "direnv", "exec", ".", "pi",
+    ] in log
+
+    # Rex: existing repo session + matching tab label reuses that tab and splits beside it.
+    result, log = run_with(
+        rex_env,
+        ["feat/new-thing"],
+        EXISTING_REX_SESSION="airport-control",
+        EXISTING_REX_WINDOW="new-thing",
+    )
+    assert result.returncode == 0, result.stderr
+    assert not any(call[:2] == ["rex", "new"] for call in log)
+    assert not any(call[:3] == ["rex", "window", "new"] for call in log)
+    assert [
+        "rex", "split", "-s", "session:existing", "-b", "block:existing-tab", "--split=right",
         "--cwd", "/tmp/checkouts/feature one", "--focus=false", "--interactive", "--json",
         "--", "direnv", "exec", ".", "pi",
     ] in log
