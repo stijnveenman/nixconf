@@ -58,13 +58,13 @@ if ! "$assume_yes"; then
   for branch in "${gone[@]}"; do
     printf '  %s\n' "$branch"
   done
-  printf 'Remove %d worktree(s)? [y/N] ' "${#gone[@]}"
+  printf 'Remove %d worktree(s)? [Y/n] ' "${#gone[@]}"
   if ! IFS= read -r reply; then
     printf '\nAborted.\n'
     exit 1
   fi
   case $reply in
-    [yY] | [yY][eE][sS]) ;;
+    "" | [yY] | [yY][eE][sS]) ;;
     *)
       printf 'Aborted.\n'
       exit 0

@@ -74,19 +74,19 @@ fi
         out = res.stdout.decode()
         self.assertIn("Would remove feat/gone-a (upstream gone)", out)
         self.assertIn("Would remove feat/gone-current (upstream gone)", out)
-        self.assertNotIn("[y/N]", out)
+        self.assertNotIn("[Y/n]", out)
         self.assertFalse(any(c.startswith("wt remove") for c in self.calls()))
 
     def test_dry_with_yes_still_does_nothing(self):
         res = self.run_script("--dry", "--yes")
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertNotIn("[y/N]", res.stdout.decode())
+        self.assertNotIn("[Y/n]", res.stdout.decode())
         self.assertFalse(any(c.startswith("wt remove") for c in self.calls()))
 
     def test_yes_skips_confirmation_and_removes(self):
         res = self.run_script("--yes")
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertNotIn("[y/N]", res.stdout.decode())
+        self.assertNotIn("[Y/n]", res.stdout.decode())
         self.assertIn("wt remove feat/gone-a", self.calls())
         self.assertIn("wt remove feat/gone-current", self.calls())
 
@@ -96,7 +96,7 @@ fi
         out = res.stdout.decode()
         self.assertIn("feat/gone-a", out)
         self.assertIn("feat/gone-current", out)
-        self.assertIn("Remove 2 worktree(s)? [y/N] ", out)
+        self.assertIn("Remove 2 worktree(s)? [Y/n] ", out)
         self.assertIn("wt remove feat/gone-a", self.calls())
         self.assertIn("wt remove feat/gone-current", self.calls())
 
@@ -104,15 +104,17 @@ fi
         res = self.run_script(stdin=b"n\n")
         self.assertEqual(res.returncode, 0, res.stderr)
         out = res.stdout.decode()
-        self.assertIn("Remove 2 worktree(s)? [y/N] ", out)
+        self.assertIn("Remove 2 worktree(s)? [Y/n] ", out)
         self.assertIn("Aborted.", out)
         self.assertFalse(any(c.startswith("wt remove") for c in self.calls()))
 
-    def test_confirm_empty_defaults_to_no(self):
+    def test_confirm_empty_defaults_to_yes(self):
         res = self.run_script(stdin=b"\n")
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("Aborted.", res.stdout.decode())
-        self.assertFalse(any(c.startswith("wt remove") for c in self.calls()))
+        out = res.stdout.decode()
+        self.assertIn("Remove 2 worktree(s)? [Y/n] ", out)
+        self.assertIn("wt remove feat/gone-a", self.calls())
+        self.assertIn("wt remove feat/gone-current", self.calls())
 
     def test_confirm_eof_aborts_nonzero(self):
         res = self.run_script(stdin=b"")
@@ -128,7 +130,7 @@ fi
         res = self.run_script(stdin=b"")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("No worktrees with a gone upstream.", res.stdout.decode())
-        self.assertNotIn("[y/N]", res.stdout.decode())
+        self.assertNotIn("[Y/n]", res.stdout.decode())
 
 
 if __name__ == "__main__":
