@@ -2,8 +2,7 @@ use crate::args::{normalize_branch, Options, Res};
 use crate::pi::generate_branch_name;
 use serde_json::Value;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
-use std::{env, fs, thread};
+use std::{env, fs};
 
 struct Out {
     ok: bool,
@@ -26,7 +25,7 @@ fn run(cmd: &str, args: &[&str], pass_stderr: bool) -> Res<Out> {
 }
 
 /// The user's login shell from the account database, not `$SHELL`, which depends on
-/// whatever launched us (e.g. macOS bash 3.2 inside a herdr popup).
+/// whatever launched us (e.g. macOS bash 3.2 inside a popup).
 fn user_shell() -> String {
     let user = env::var("USER").unwrap_or_default();
     let lookup = |cmd: &str, args: &[&str], parse: fn(&str) -> Option<String>| {
@@ -100,32 +99,18 @@ fn need(text: &str, what: &str, path: &[&str]) -> Res<String> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mux {
-    Herdr,
-    Rex,
-}
-
 fn env_non_empty(name: &str) -> bool {
     env::var_os(name).is_some_and(|v| !v.is_empty())
 }
 
-fn detect_mux() -> Res<Mux> {
-    match env::var("TERM_PROGRAM").ok().as_deref() {
-        Some("rex") => return Ok(Mux::Rex),
-        Some("herdr") => return Ok(Mux::Herdr),
-        _ => {}
-    }
-    if env_non_empty("REX_BLOCK") || env_non_empty("REX_SESSION") {
-        return Ok(Mux::Rex);
-    }
-    if ["HERDR_ENV", "HERDR_PANE_ID", "HERDR_ACTIVE_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_SOCKET_PATH"]
-        .iter()
-        .any(|k| env_non_empty(k))
+fn ensure_rex() -> Res<()> {
+    if env::var("TERM_PROGRAM").ok().as_deref() == Some("rex")
+        || env_non_empty("REX_BLOCK")
+        || env_non_empty("REX_SESSION")
     {
-        return Ok(Mux::Herdr);
+        return Ok(());
     }
-    Err("cannot detect terminal multiplexer: neither Herdr nor Rex environment is set".into())
+    Err("cannot detect Rex environment".into())
 }
 
 fn info(message: &str) {
@@ -188,21 +173,10 @@ pub fn start(mut o: Options) -> Res<()> {
         info(&format!("Using branch {branch}."));
     }
     ok("git", &["check-ref-format", "--branch", &branch], false)?;
-    let mux = detect_mux()?;
+    ensure_rex()?;
 
     // Resolve repository identity from cwd before creating the worktree.
-    let repo_root = match mux {
-        Mux::Herdr => {
-            let cwd = env::current_dir().map_err(|e| e.to_string())?;
-            let listed = ok("herdr", &["worktree", "list", "--cwd", &cwd.to_string_lossy()], false)?;
-            Some(need(&listed, "repo root", &["result", "source", "repo_root"])?)
-        }
-        Mux::Rex => None,
-    };
-    let repo_name = match mux {
-        Mux::Herdr => None,
-        Mux::Rex => Some(repo_name_from_git()?),
-    };
+    let repo_name = repo_name_from_git()?;
 
     let mut args: Vec<String> = ["switch", "--no-cd", "--format=json"].map(String::from).into();
     let target;
@@ -225,112 +199,7 @@ pub fn start(mut o: Options) -> Res<()> {
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let checkout = need(&wt_in_shell(&refs)?, "worktree path", &["path"])?;
 
-    match mux {
-        Mux::Herdr => start_herdr(&o, repo_root.as_deref().unwrap(), &branch, &checkout, &prompt),
-        Mux::Rex => start_rex(&o, repo_name.as_deref().unwrap(), &branch, &checkout, &prompt),
-    }
-}
-
-fn start_herdr(o: &Options, repo_root: &str, branch: &str, checkout: &str, prompt: &str) -> Res<()> {
-    // Opening via the primary checkout nests the workspace under the correct repo,
-    // including when this command was invoked inside another linked worktree.
-    let opened = ok(
-        "herdr",
-        &["worktree", "open", "--cwd", repo_root, "--path", checkout, "--label", branch, "--no-focus"],
-        false,
-    )?;
-    let workspace = need(&opened, "workspace id", &["result", "workspace", "workspace_id"])?;
-    let root_pane = need(&opened, "root pane", &["result", "root_pane", "pane_id"])?;
-
-    // Always use a new pane: an existing workspace may have a busy root terminal.
-    let split = ok(
-        "herdr",
-        &["pane", "split", &root_pane, "--direction", "right", "--cwd", checkout, "--no-focus"],
-        false,
-    )?;
-    let pane = need(&split, "pane id", &["result", "pane", "pane_id"])?;
-    let sanitized: String = pane.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-    let name: String = format!("pi-{sanitized}").to_lowercase().chars().take(32).collect();
-
-    let mut start_args = vec!["agent", "start", &name, "--kind", "pi", "--pane", &pane, "--timeout", "60000"];
-    let mut agent_flags: Vec<&str> = Vec::new();
-    if let Some(model) = &o.model {
-        agent_flags.extend(["--model", model]);
-    }
-    if let Some(effort) = &o.effort {
-        agent_flags.extend(["--thinking", effort]);
-    }
-    if !agent_flags.is_empty() {
-        start_args.push("--");
-        start_args.extend(agent_flags);
-    }
-    // A new pane is busy while shell init runs (e.g. direnv evaluating a flake for
-    // a fresh checkout). Herdr rejects the start before sending input, so retry.
-    let deadline = Instant::now() + Duration::from_secs(300);
-    let mut announced = false;
-    loop {
-        let r = run("herdr", &start_args, false)?;
-        if r.ok {
-            break;
-        }
-        let code = serde_json::from_str::<Value>(&r.stderr)
-            .ok()
-            .and_then(|v| v["error"]["code"].as_str().map(String::from));
-        if code.as_deref() != Some("agent_pane_busy") || Instant::now() >= deadline {
-            eprintln!("{}", r.stderr);
-            return Err(format!("could not start pi in pane {pane}"));
-        }
-        if !announced {
-            info(&format!("Waiting for shell initialization in pane {pane} (e.g. direnv)."));
-            announced = true;
-        }
-        thread::sleep(Duration::from_millis(500));
-    }
-    if o.focus {
-        ok("herdr", &["agent", "focus", &name], false)?;
-    }
-    if !prompt.is_empty() {
-        // Herdr can report Pi ready while its project-trust selector is still open.
-        // Pi sets this title after its interactive UI and startup extensions initialize.
-        let deadline = Instant::now() + Duration::from_secs(300);
-        let mut announced = false;
-        loop {
-            let r = run("herdr", &["agent", "get", &name], false)?;
-            if !r.ok {
-                return Err(format!("cannot inspect {name}; prompt was not sent"));
-            }
-            let v: Value = serde_json::from_str(&r.stdout).unwrap_or(Value::Null);
-            let agent = &v["result"]["agent"];
-            if agent["terminal_title_stripped"].as_str().unwrap_or("").starts_with("π - ") {
-                if agent["agent_status"].as_str() == Some("blocked") {
-                    return Err(format!("{name} is blocked; prompt was not sent"));
-                }
-                break;
-            }
-            if !announced {
-                info(&format!("Waiting for Pi startup in {name}; resolve any project-trust dialog there."));
-                announced = true;
-            }
-            if Instant::now() >= deadline {
-                return Err(format!("timed out waiting for {name}; prompt was not sent"));
-            }
-            thread::sleep(Duration::from_millis(250));
-        }
-        // Confirm the turn starts, but do not wait for the task to finish or retry a
-        // stalled submission: Herdr cannot prove that a timed-out prompt was lost.
-        let r = run(
-            "herdr",
-            &["agent", "prompt", &name, prompt, "--wait", "--until", "working", "--timeout", "15000"],
-            false,
-        )?;
-        if !r.ok {
-            return Err(format!(
-                "could not confirm prompt delivery to {name}; it may already have been sent, so inspect the pane before retrying"
-            ));
-        }
-    }
-    println!("Started {name} in {checkout} (workspace {workspace}, pane {pane})");
-    Ok(())
+    start_rex(&o, &repo_name, &branch, &checkout, &prompt)
 }
 
 fn repo_name_from_git() -> Res<String> {

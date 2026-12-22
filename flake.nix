@@ -13,9 +13,6 @@
     home-manager.url = "github:nix-community/home-manager";
     home-manager.inputs.nixpkgs.follows = "nixpkgs";
 
-    disko.url = "github:nix-community/disko";
-    disko.inputs.nixpkgs.follows = "nixpkgs";
-
     catppuccin.url = "github:catppuccin/nix";
     catppuccin.inputs.nixpkgs.follows = "nixpkgs";
 
@@ -24,19 +21,12 @@
     claude-desktop.url = "github:heytcass/claude-desktop-linux-flake";
     claude-desktop.inputs.nixpkgs.follows = "nixpkgs";
 
-    herdr.url = "github:herdrdev/herdr/v0.9.5";
-    herdr.inputs.nixpkgs.follows = "nixpkgs";
-
     pi-web-access = {
       url = "github:nicobailon/pi-web-access";
       flake = false;
     };
     pi-packages = {
       url = "github:gotgenes/pi-packages";
-      flake = false;
-    };
-    smart-splits-backend-herdr = {
-      url = "github:adriankarlen/smart-splits-backend-herdr";
       flake = false;
     };
   };

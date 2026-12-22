@@ -1,5 +1,4 @@
--- Herdr keybindings (prefix ctrl+a) ported to Rex. Herdr workspaces map to
--- Rex sessions and Herdr panes/tabs to Rex panes/tabs.
+-- Prefix ctrl+a keybindings for Rex.
 local prefix = "ctrl+a>"
 
 local function bind(key, action, args)

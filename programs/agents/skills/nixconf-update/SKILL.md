@@ -82,7 +82,7 @@ Split every changed package into two groups. Decide by what the repository refer
 - **Explicit packages**: packages the configuration itself names. Find them by searching the repo (`modules/`), for example:
   - entries in `home.packages` / `environment.systemPackages` (`pkgs.<name>`, `with pkgs; [ ... ]`);
   - programs and services the config turns on (`programs.<name>.enable`, `services.<name>.enable`, `programs.<name>.package`);
-  - packages taken from flake inputs (`inputs.<name>.packages...`, such as Pi, herdr, niri, claude-desktop) and inputs the config builds itself (Pi extensions, Neovim plugins).
+  - packages taken from flake inputs (`inputs.<name>.packages...`, such as Pi, niri, claude-desktop) and inputs the config builds itself (Pi extensions, Neovim plugins).
 
   When unsure whether a changed closure entry is explicit, grep the repo for its name. If it is not referenced, it is implicit.
 - **Implicit packages**: everything else in the diff — libraries, runtimes, compilers, codecs, fonts pulled in by other packages, and dependencies of explicit packages.

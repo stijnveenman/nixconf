@@ -43,7 +43,7 @@ in {
         quit-after-last-window-closed = true;
 
         # Ghostty maps Cmd+Left/Right to Ctrl+A/E by default, and Ctrl+A is the
-        # herdr prefix. Send Home/End instead.
+        # multiplexer prefix. Send Home/End instead.
         keybind = [
           "super+arrow_left=text:\\x1b[H"
           "super+arrow_right=text:\\x1b[F"

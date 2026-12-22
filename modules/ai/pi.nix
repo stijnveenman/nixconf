@@ -36,10 +36,6 @@ in {
           subdir = "packages/pi-subagents";
           hash = "sha256-e8FVjElaVn6jjlXrpryqKEeRtorNu+p+exet3QGH5m0=";
         })
-        {
-          name = "herdr-agent-state.ts";
-          path = "${inputs.herdr}/src/integration/assets/pi/herdr-agent-state.ts";
-        }
       ];
       ".pi/agent/agents".source = pi.directory "agents" [".gitkeep"] [];
     };

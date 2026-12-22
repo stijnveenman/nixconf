@@ -1,18 +1,7 @@
 return {
   "mrjones2014/smart-splits.nvim",
   lazy = false,
-  dependencies = {
-    {
-      "adriankarlen/smart-splits-backend-herdr",
-      main = "smart-splits-backend-herdr",
-      opts = {},
-    },
-  },
   opts = {
-    mux = {
-      backend = "smart-splits-backend-herdr",
-      warn_if_unusable = false,
-    },
     move = {
       at_edge = function(ctx)
         if vim.env.REX_BLOCK == nil then

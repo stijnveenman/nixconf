@@ -8,9 +8,8 @@ vim.g.snacks_animate = false
 -- over SSH.
 vim.opt.clipboard = "unnamedplus"
 
--- Over SSH, copy through OSC 52. Herdr forwards OSC 52 writes to the local
--- terminal but does not answer clipboard reads, so paste returns the last
--- yank; paste from the local clipboard with the terminal's paste key.
+-- Over SSH, copy through OSC 52. Paste returns the last yank so paste from the
+-- local clipboard uses the terminal's paste key instead of an OSC 52 read.
 if vim.env.SSH_CONNECTION then
   local osc52 = require("vim.ui.clipboard.osc52")
   local last = { {}, "v" }

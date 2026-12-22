@@ -28,7 +28,6 @@
           pkgs.git-crypt
           pkgs.gh
           pkgs.worktrunk
-          inputs'.herdr.packages.default
           inputs'.pi.packages.default
         ]}
       '';

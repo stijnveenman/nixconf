@@ -50,14 +50,6 @@ If switch (activation) fails:
   resolve the failure, including conflicts with existing configuration files.
 - Leave remediation to the user unless they later make a separate request.
 
-## herdr-remote
-
-Follow the normal build and switch rules when working on the VM itself. Ask
-permission before using NixOS Anywhere or running a remote build or switch for
-this VM. Only mention updating it when the user explicitly asks for changes to
-this machine. See `modules/hosts/herdr-remote/README.md` for update and install commands;
-NixOS Anywhere's default install flow erases the configured disk.
-
 ## Claude cloud sessions
 
 GitHub tarball and API downloads are blocked there (git fetches work), so
@@ -74,8 +66,7 @@ is built on every fresh container.
 ## Reload notes
 
 `nh` does not have a separate daemon reload step; use the normal build and
-switch workflow. Reload a running Herdr server after changing its config with
-`herdr server reload-config`.
+switch workflow.
 
 ## Searching packages
 
