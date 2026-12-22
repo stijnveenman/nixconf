@@ -30,6 +30,5 @@ local function popup(name, title, command, env)
 end
 
 popup("lazygit_popup", "lazygit", { "lazygit" })
-popup("gh_dash_popup", "gh dash", { "gh-dash" })
 popup("wt_start_popup", "wt start", { "wt-start" }, { WT_START_POPUP = "1" })
 popup("temp_shell_popup", "temp shell")

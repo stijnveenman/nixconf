@@ -26,7 +26,6 @@ in {
       hm.zsh
       hm.process-compose
       hm.lazygit
-      hm.gh-dash
       hm.tailscale-hosts
     ];
 

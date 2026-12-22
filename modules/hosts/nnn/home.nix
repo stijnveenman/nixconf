@@ -23,7 +23,6 @@ in {
       hm.zsh
       hm.process-compose
       hm.lazygit
-      hm.gh-dash
       hm.askpass
       hm.nnn-niri
       hm.nnn-noctalia

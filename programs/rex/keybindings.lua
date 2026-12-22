@@ -81,5 +81,4 @@ focus_unless_nvim("ctrl+l", "right")
 -- popups
 bind("shift+g", "wt_start_popup")
 rex.bind("ctrl+g", "lazygit_popup")
-rex.bind("ctrl+-", "gh_dash_popup")
 rex.bind("ctrl+/", "temp_shell_popup")
