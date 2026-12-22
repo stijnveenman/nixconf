@@ -1,9 +1,11 @@
 /**
- * Custom footer that mirrors Pi's built-in footer and adds right-aligned
- * GitHub Copilot quota usage on Line 1: `(15k / 20k) 75%`.
+ * Custom footer that mirrors Pi's built-in footer, displays git project name
+ * and current branch PR link (with merged badge) when inside a git repo, and
+ * adds right-aligned GitHub Copilot quota usage on Line 1: `(15k / 20k) 75%`.
  */
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -12,7 +14,7 @@ import type {
   Theme,
 } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { hyperlink, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 const POLL_INTERVAL_MS = 60_000;
 const TURN_REFRESH_DELAY_MS = 3_000;
@@ -24,6 +26,12 @@ type QuotaInfo = {
   used: number;
   percentUsed: number;
   unlimited: boolean;
+};
+
+type PrInfo = {
+  number: number;
+  url: string;
+  state: "OPEN" | "MERGED";
 };
 
 type UsageLike = {
@@ -64,6 +72,73 @@ function formatCwdForFooter(cwd: string, home: string | undefined): string {
     return relativeToHome === "" ? "~" : `~${sep}${relativeToHome}`;
   }
   return cwd;
+}
+
+function getGitProjectName(cwd: string): string | undefined {
+  let dir = resolve(cwd);
+  while (true) {
+    const gitPath = join(dir, ".git");
+    if (existsSync(gitPath)) {
+      try {
+        const stat = statSync(gitPath);
+        if (stat.isFile()) {
+          const content = readFileSync(gitPath, "utf8").trim();
+          if (content.startsWith("gitdir: ")) {
+            const gitDir = resolve(dir, content.slice(8).trim());
+            const commonDirPath = join(gitDir, "commondir");
+            const commonGitDir = existsSync(commonDirPath)
+              ? resolve(gitDir, readFileSync(commonDirPath, "utf8").trim())
+              : gitDir;
+            if (basename(commonGitDir) === ".git") {
+              return basename(dirname(commonGitDir));
+            }
+            if (commonGitDir.endsWith(".git")) {
+              return basename(commonGitDir, ".git");
+            }
+            return basename(dir);
+          }
+        } else if (stat.isDirectory()) {
+          return basename(dir);
+        }
+      } catch {
+        return undefined;
+      }
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}
+
+async function fetchPrInfo(
+  pi: ExtensionAPI,
+  cwd: string,
+  signal?: AbortSignal,
+): Promise<PrInfo | undefined> {
+  try {
+    const res = await pi.exec("gh", ["pr", "view", "--json", "number,url,state"], {
+      cwd,
+      signal,
+      timeout: FETCH_TIMEOUT_MS,
+    });
+    if (res.code !== 0) return undefined;
+    const parsed = JSON.parse(res.stdout) as {
+      number?: unknown;
+      url?: unknown;
+      state?: unknown;
+    };
+    if (
+      typeof parsed.number === "number" &&
+      typeof parsed.url === "string" &&
+      parsed.url.length > 0 &&
+      (parsed.state === "OPEN" || parsed.state === "MERGED")
+    ) {
+      return { number: parsed.number, url: parsed.url, state: parsed.state };
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function firstNum(raw: Record<string, unknown>, ...keys: string[]): number | undefined {
@@ -225,12 +300,25 @@ function computeSessionStats(entries: readonly SessionEntry[]) {
 
 export default function (pi: ExtensionAPI) {
   let latestCtx: ExtensionContext | undefined;
+  let latestFooterData: ReadonlyFooterDataProvider | undefined;
   let quota: QuotaInfo | undefined;
+  let pr: PrInfo | undefined;
+  let prKey: string | undefined;
   let requestRender: (() => void) | undefined;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   let turnRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   let fetchAbort: AbortController | undefined;
   let fetchInFlight = false;
+  let prFetchAbort: AbortController | undefined;
+  let prFetchKey: string | undefined;
+  let cachedGitProject: { cwd: string; projectName: string | undefined } | undefined;
+
+  const getCachedGitProjectName = (cwd: string): string | undefined => {
+    if (cachedGitProject?.cwd === cwd) return cachedGitProject.projectName;
+    const projectName = getGitProjectName(cwd);
+    cachedGitProject = { cwd, projectName };
+    return projectName;
+  };
 
   const stopTimers = () => {
     if (pollTimer !== undefined) {
@@ -244,6 +332,9 @@ export default function (pi: ExtensionAPI) {
     fetchAbort?.abort();
     fetchAbort = undefined;
     fetchInFlight = false;
+    prFetchAbort?.abort();
+    prFetchAbort = undefined;
+    prFetchKey = undefined;
   };
 
   const refreshQuota = async () => {
@@ -269,11 +360,64 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
+  const refreshPr = async () => {
+    const cwd = latestCtx?.sessionManager.getCwd();
+    const branch = latestFooterData?.getGitBranch() ?? null;
+    if (!cwd || !branch || branch === "detached" || !getCachedGitProjectName(cwd)) {
+      prFetchAbort?.abort();
+      prFetchAbort = undefined;
+      prFetchKey = undefined;
+      if (pr !== undefined || prKey !== undefined) {
+        pr = undefined;
+        prKey = undefined;
+        requestRender?.();
+      }
+      return;
+    }
+
+    const key = `${cwd}\0${branch}`;
+    if (prKey !== key && pr !== undefined) {
+      pr = undefined;
+      prKey = key;
+      requestRender?.();
+    }
+
+    if (prFetchKey === key && prFetchAbort) return;
+
+    prFetchAbort?.abort();
+    const controller = new AbortController();
+    prFetchAbort = controller;
+    prFetchKey = key;
+
+    try {
+      const next = await fetchPrInfo(pi, cwd, controller.signal);
+      if (controller.signal.aborted) return;
+      const currentCwd = latestCtx?.sessionManager.getCwd();
+      const currentBranch = latestFooterData?.getGitBranch() ?? null;
+      if (`${currentCwd}\0${currentBranch}` !== key) return;
+
+      const changed =
+        prKey !== key ||
+        pr?.number !== next?.number ||
+        pr?.url !== next?.url ||
+        pr?.state !== next?.state;
+      pr = next;
+      prKey = key;
+      if (changed) requestRender?.();
+    } finally {
+      if (prFetchAbort === controller) {
+        prFetchAbort = undefined;
+        prFetchKey = undefined;
+      }
+    }
+  };
+
   const scheduleTurnRefresh = () => {
     if (turnRefreshTimer !== undefined) clearTimeout(turnRefreshTimer);
     turnRefreshTimer = setTimeout(() => {
       turnRefreshTimer = undefined;
       void refreshQuota();
+      void refreshPr();
     }, TURN_REFRESH_DELAY_MS);
     turnRefreshTimer.unref?.();
   };
@@ -286,16 +430,23 @@ export default function (pi: ExtensionAPI) {
     void refreshQuota();
     pollTimer = setInterval(() => {
       void refreshQuota();
+      void refreshPr();
     }, POLL_INTERVAL_MS);
     pollTimer.unref?.();
 
     ctx.ui.setFooter((tui, theme, footerData: ReadonlyFooterDataProvider) => {
+      latestFooterData = footerData;
       requestRender = () => tui.requestRender();
-      const unsubBranch = footerData.onBranchChange(() => tui.requestRender());
+      void refreshPr();
+      const unsubBranch = footerData.onBranchChange(() => {
+        void refreshPr();
+        tui.requestRender();
+      });
 
       return {
         dispose() {
           unsubBranch();
+          if (latestFooterData === footerData) latestFooterData = undefined;
           requestRender = undefined;
         },
         invalidate() {},
@@ -306,20 +457,29 @@ export default function (pi: ExtensionAPI) {
           const contextUsage = activeCtx.getContextUsage();
           const model = activeCtx.model;
 
-          // Line 1: cwd (branch) • sessionName [right-aligned quota]
-          let pwd = formatCwdForFooter(
-            activeCtx.sessionManager.getCwd(),
-            process.env.HOME || process.env.USERPROFILE,
-          );
+          // Line 1: project (branch) #pr [✓] • sessionName [right-aligned quota]
+          const cwd = activeCtx.sessionManager.getCwd();
+          const gitProject = getCachedGitProjectName(cwd);
           const branch = footerData.getGitBranch();
-          if (branch) pwd = `${pwd} (${branch})`;
+
+          let leftBase = gitProject ?? formatCwdForFooter(cwd, process.env.HOME || process.env.USERPROFILE);
+          if (branch) leftBase = `${leftBase} (${branch})`;
+
+          let leftStyled = theme.fg("dim", leftBase);
+          const currentPrKey = branch ? `${cwd}\0${branch}` : undefined;
+          if (pr && prKey === currentPrKey) {
+            const prLink = hyperlink(theme.fg("dim", `#${pr.number}`), pr.url);
+            const mergedBadge = pr.state === "MERGED" ? ` ${theme.fg("success", "✓")}` : "";
+            leftStyled += ` ${prLink}${mergedBadge}`;
+          }
+
           const sessionName = activeCtx.sessionManager.getSessionName();
-          if (sessionName) pwd = `${pwd} • ${sessionName}`;
+          if (sessionName) leftStyled += theme.fg("dim", ` • ${sessionName}`);
 
           const quotaStr = formatQuotaText(quota, theme);
           let line1: string;
           if (!quotaStr) {
-            line1 = truncateToWidth(theme.fg("dim", pwd), width, theme.fg("dim", "..."));
+            line1 = truncateToWidth(leftStyled, width, theme.fg("dim", "..."));
           } else {
             const quotaWidth = visibleWidth(quotaStr);
             const minGap = 2;
@@ -331,9 +491,11 @@ export default function (pi: ExtensionAPI) {
                 line1 = " ".repeat(Math.max(0, width - quotaWidth)) + quotaStr;
               } else {
                 const leftText =
-                  visibleWidth(pwd) > maxLeftWidth ? truncateToWidth(pwd, maxLeftWidth, "...") : pwd;
+                  visibleWidth(leftStyled) > maxLeftWidth
+                    ? truncateToWidth(leftStyled, maxLeftWidth, theme.fg("dim", "..."))
+                    : leftStyled;
                 const padding = " ".repeat(Math.max(minGap, width - visibleWidth(leftText) - quotaWidth));
-                line1 = theme.fg("dim", leftText) + padding + quotaStr;
+                line1 = leftText + padding + quotaStr;
               }
             }
           }
@@ -468,6 +630,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_shutdown", () => {
     stopTimers();
     latestCtx = undefined;
+    latestFooterData = undefined;
     requestRender = undefined;
   });
 }
