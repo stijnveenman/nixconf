@@ -6,7 +6,7 @@
  * - Streams PR events via `gh event listen` when available, falling back to polling; only acts while the agent is idle.
  * - Failing CI logs are summarised by a cheap model before prompting.
  * - Stops after idleTimeoutMinutes (default 60) without activity (new failures/comments, pending checks, agent work).
- * - Any user prompt or Escape cancels the watch.
+ * - Pressing Escape cancels the watch (user messages pause it while the agent works).
  * - While watching, bash commands that would post PR comments/reviews are blocked.
  *
  * Config (optional): `~/.pi/agent/watch-pr.json`, overridden per key by
@@ -1130,7 +1130,10 @@ export default function (pi: ExtensionAPI) {
       w.activity = undefined;
     }
     // Bail out if cancelled or the user started something meanwhile.
-    if (!isActive(w) || !w.ctx.isIdle() || promptInFlight || triaging) return;
+    if (!isActive(w) || !w.ctx.isIdle() || promptInFlight || triaging) {
+      if (isActive(w)) w.pendingRefresh = true;
+      return;
+    }
 
     const acceptedCopilotIssues: Array<{ thread: Thread; steering?: string }> = [];
     const pendingResolutions: Array<Promise<boolean>> = [];
@@ -1208,7 +1211,10 @@ export default function (pi: ExtensionAPI) {
       }
     }
 
-    if (!isActive(w) || !w.ctx.isIdle() || promptInFlight) return;
+    if (!isActive(w) || !w.ctx.isIdle() || promptInFlight) {
+      if (isActive(w)) w.pendingRefresh = true;
+      return;
+    }
 
     w.lastActivityAt = Date.now();
     if (newConflict) w.conflictNotified = true;
@@ -1554,12 +1560,9 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  pi.on("input", async (event) => {
-    if (watches.size > 0 && event.source !== "extension") stopAll("user prompt");
-  });
-
   pi.on("agent_start", async () => {
     promptInFlight = false;
+    for (const w of watches.values()) w.lastActivityAt = Date.now();
   });
 
   pi.on("agent_settled", async () => {
