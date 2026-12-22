@@ -22,6 +22,7 @@ in {
       hm.herdr
       hm.worktrunk
       hm.zsh
+      hm.process-compose
       hm.lazygit
       hm.gh-dash
       hm.pr-review

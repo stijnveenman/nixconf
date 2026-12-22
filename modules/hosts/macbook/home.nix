@@ -25,6 +25,7 @@ in {
       hm.herdr
       hm.worktrunk
       hm.zsh
+      hm.process-compose
       hm.lazygit
       hm.gh-dash
       hm.pr-review
@@ -49,7 +50,6 @@ in {
       # Pin nix-shell's <nixpkgs> to this flake's nixpkgs.
       NIX_PATH = "nixpkgs=${inputs.nixpkgs}";
       RUSH_PARALLELISM = "60%";
-      PC_HIDE_DISABLED_PROC = "1";
       # macOS Application Firewall (state 2) drops connections to our own Tailscale IP.
       LAVISH_AXI_HOST = "127.0.0.1";
     };
