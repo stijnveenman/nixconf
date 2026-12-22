@@ -15,7 +15,7 @@ bind("shift+w", "session.rename")
 bind("shift+d", "session.close")
 
 -- tabs
-bind("c", "client.tab.new")
+bind("c", "new_tab")
 bind("n", "cycle_tab", { delta = 1 })
 bind("p", "cycle_tab", { delta = -1 })
 bind("shift+t", "client.tab.rename")
