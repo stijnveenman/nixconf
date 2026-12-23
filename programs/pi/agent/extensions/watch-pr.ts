@@ -310,6 +310,7 @@ type Watch = {
   polling: boolean;
   seenComments: Set<string>;
   seenChecks: Set<string>;
+  resolvableCopilotThreads: Set<string>;
   unsubscribeInput: () => void;
   // Widget state
   checks?: Check[];
@@ -359,6 +360,10 @@ Be concise. Do not propose code changes. Ignore noise such as setup steps and wa
 
 const NO_REPLY_NOTE = `IMPORTANT: Never reply to, react to, resolve, or post PR comments or reviews
 (no \`gh pr comment\`, \`gh pr review\`, \`gh api\` comment/review mutations). Only change code.`;
+
+const NO_REPLY_EXCEPT_RESOLVE_COPILOT_NOTE = `IMPORTANT: Never reply to, react to, or post any PR comments or reviews
+(no \`gh pr comment\`, \`gh pr review\`, or comment/reply/review/reaction mutations).
+Only resolve the accepted Copilot review threads listed above with \`resolveReviewThread\` after pushing the fix — do not comment on the PR at all.`;
 
 const CONFIG_FILE = "watch-pr.json";
 
@@ -429,12 +434,37 @@ function resolveSummaryModel(ctx: ExtensionContext, spec: string) {
   return ctx.model;
 }
 
+function isResolveOnlyGraphqlMutation(segment: string): boolean {
+  if (!/\bresolveReviewThread\b/.test(segment)) return false;
+  if (/--input\b|\$\(|`/.test(segment)) return false;
+  if (/(?:^|\s)(?:-f|-F|--field|--raw-field)(?:\s+|=)query=@/.test(segment)) return false;
+  const cleaned = segment.replace(/\bmutation(?:\s+[A-Za-z_]\w*)?\s*\(/gi, " ");
+  const calls = [...cleaned.matchAll(/\b([A-Za-z_]\w*)\s*\(/g)].map((m) => m[1]!);
+  return calls.length > 0 && calls.every((name) => name === "resolveReviewThread");
+}
+
+function isAllowedCopilotResolve(
+  command: string,
+  segment: string,
+  allowedResolveThreadIds?: ReadonlySet<string>,
+): boolean {
+  if (!allowedResolveThreadIds || allowedResolveThreadIds.size === 0) return false;
+  if (!isResolveOnlyGraphqlMutation(segment)) return false;
+  const mentionedAllowed = [...allowedResolveThreadIds].some((id) => command.includes(id));
+  if (!mentionedAllowed) return false;
+  const prrtIds = [...command.matchAll(/\bPRRT_[A-Za-z0-9_-]+\b/g)].map((m) => m[0]);
+  return prrtIds.every((id) => allowedResolveThreadIds.has(id));
+}
+
 // Best-effort detection of gh commands that post or edit PR comments/reviews.
-function postsPrComment(command: string): boolean {
+function postsPrComment(command: string, allowedResolveThreadIds?: ReadonlySet<string>): boolean {
   if (/\bgh\s+(pr|issue)\s+(comment|review)\b/.test(command)) return true;
   for (const segment of command.split(/&&|\|\||;|\n|\|/)) {
     if (!/\bgh\s+api\b/.test(segment)) continue;
-    if (/\bgraphql\b/.test(segment) && /\bmutation\b/i.test(segment)) return true;
+    if (/\bgraphql\b/.test(segment) && /\bmutation\b/i.test(segment)) {
+      if (isAllowedCopilotResolve(command, segment, allowedResolveThreadIds)) continue;
+      return true;
+    }
     if (!/(comments|reviews|replies|reactions)/.test(segment)) continue;
     const writes =
       /(-X|--method)\s*['"]?(POST|PATCH|PUT|DELETE)/i.test(segment) ||
@@ -504,7 +534,7 @@ export default function (pi: ExtensionAPI) {
         state: "done",
         id,
         title,
-        message: `Checks green (${passed} passed), no unresolved comments`,
+        message: `Checks green (${passed} passed), no unresolved Copilot comments`,
       };
     }
 
@@ -521,7 +551,7 @@ export default function (pi: ExtensionAPI) {
         state: "idle",
         id,
         title,
-        message: `${w.unresolvedThreads} unresolved thread${w.unresolvedThreads === 1 ? "" : "s"}`,
+        message: `${w.unresolvedThreads} unresolved Copilot thread${w.unresolvedThreads === 1 ? "" : "s"}`,
       };
     }
 
@@ -622,8 +652,8 @@ export default function (pi: ExtensionAPI) {
       function commentsRow(): { icon: string; text: string } {
         const n = w.unresolvedThreads;
         if (n === undefined) return { icon: spin(), text: theme.fg("muted", "loading…") };
-        if (n === 0) return { icon: theme.fg("success", "✓"), text: theme.fg("muted", "no unresolved threads") };
-        return { icon: theme.fg("warning", "●"), text: theme.fg("warning", `${n} unresolved thread${n === 1 ? "" : "s"}`) };
+        if (n === 0) return { icon: theme.fg("success", "✓"), text: theme.fg("muted", "no unresolved Copilot threads") };
+        return { icon: theme.fg("warning", "●"), text: theme.fg("warning", `${n} unresolved Copilot thread${n === 1 ? "" : "s"}`) };
       }
 
       function approvalRow(): { icon: string; text: string } {
@@ -1104,7 +1134,7 @@ export default function (pi: ExtensionAPI) {
 
     const failed = checks.filter((c) => c.bucket === "fail" && !w.seenChecks.has(`${c.name}|${c.link}`));
     w.checks = checks;
-    w.unresolvedThreads = comments.threads.length;
+    w.unresolvedThreads = comments.threads.filter(isCopilotThread).length;
     w.approval = comments.approval;
     w.conflicting = comments.conflicting;
     const newConflict = comments.conflicting && !w.conflictNotified;
@@ -1176,8 +1206,10 @@ export default function (pi: ExtensionAPI) {
 
             if (decision.action === "fix") {
               acceptedCopilotIssues.push({ thread });
+              w.resolvableCopilotThreads.add(thread.id);
             } else if (decision.action === "fix-with-steering") {
               acceptedCopilotIssues.push({ thread, steering: decision.steering });
+              w.resolvableCopilotThreads.add(thread.id);
             } else {
               const reason: CopilotResolutionReason = decision.action === "wont-fix" ? "WONT_FIX" : "INVALID";
               pendingResolutions.push(
@@ -1272,17 +1304,27 @@ export default function (pi: ExtensionAPI) {
     }
     if (acceptedCopilotIssues.length > 0) {
       const formatted = acceptedCopilotIssues.map(({ thread, steering }, idx) => {
-        const heading = `### Issue ${idx + 1}: ${thread.path ?? "(file)"}${thread.line ? `:${thread.line}` : ""}`;
+        const heading = `### Issue ${idx + 1}: ${thread.path ?? "(file)"}${thread.line ? `:${thread.line}` : ""} (thread ID: \`${thread.id}\`)`;
         const body = thread.comments.map(formatComment).join("\n\n");
         const steeringBlock = steering ? `\n\n**User steering:** ${steering}` : "";
         return `${heading}\n\n${body}${steeringBlock}`;
       });
-      parts.push(`## Copilot review issues to fix\n\n${formatted.join("\n\n")}\n\nFix each Copilot issue listed above, following any user steering instructions.`);
+      parts.push(
+        `## Copilot review issues to fix\n\n${formatted.join("\n\n")}\n\n` +
+          `Fix each Copilot issue listed above, following any user steering instructions. ` +
+          `After committing and pushing the fix, mark each fixed Copilot thread as resolved without posting any comment on the PR:\n` +
+          `\`\`\`bash\n` +
+          `gh api graphql -f query='mutation($threadId:ID!){ resolveReviewThread(input:{threadId:$threadId,resolutionReason:ADDRESSED}){ thread{ id isResolved } } }' -F threadId=<THREAD_ID>\n` +
+          `\`\`\``,
+      );
     }
     if (newConflict) {
       parts.push("## Merge conflicts\n\nThe PR has merge conflicts with its base branch. Merge or rebase the base branch, resolve the conflicts, and push.");
     }
-    parts.push("Then commit and push.", NO_REPLY_NOTE);
+    parts.push(
+      "Then commit and push.",
+      acceptedCopilotIssues.length > 0 ? NO_REPLY_EXCEPT_RESOLVE_COPILOT_NOTE : NO_REPLY_NOTE,
+    );
 
     w.fixing = true;
     promptInFlight = true;
@@ -1480,6 +1522,7 @@ export default function (pi: ExtensionAPI) {
       polling: false,
       seenComments: new Set(),
       seenChecks: new Set(),
+      resolvableCopilotThreads: new Set(),
       unsubscribeInput: () => {},
       fixing: false,
       lastActivityAt: Date.now(),
@@ -1567,6 +1610,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("agent_settled", async () => {
     for (const w of watches.values()) {
+      if (w.fixing) w.pendingRefresh = true;
       w.fixing = false;
       syncProgramStatus(w);
     }
@@ -1575,8 +1619,18 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("tool_call", async (event) => {
     if (watches.size === 0 || !isToolCallEventType("bash", event)) return;
-    if (postsPrComment(event.input.command)) {
-      return { block: true, reason: "watch-pr: posting PR comments or reviews is not allowed. Only change code." };
+    const allowedThreadIds = new Set<string>();
+    for (const w of watches.values()) {
+      for (const id of w.resolvableCopilotThreads) allowedThreadIds.add(id);
+    }
+    if (postsPrComment(event.input.command, allowedThreadIds)) {
+      return {
+        block: true,
+        reason:
+          allowedThreadIds.size > 0
+            ? "watch-pr: posting PR comments or reviews is not allowed. Only change code and resolve the accepted Copilot review threads."
+            : "watch-pr: posting PR comments or reviews is not allowed. Only change code.",
+      };
     }
   });
 
