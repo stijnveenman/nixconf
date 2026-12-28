@@ -14,7 +14,7 @@ pub struct Options {
     #[arg(value_parser = non_empty)]
     pub branch: Option<String>,
 
-    /// Base to create the branch from (worktrunk shortcuts such as pr:123 work)
+    /// Base to create the branch from; defaults to latest origin main (worktrunk shortcuts such as pr:123 work)
     #[arg(long, conflicts_with = "pr", value_parser = non_empty)]
     pub base: Option<String>,
 

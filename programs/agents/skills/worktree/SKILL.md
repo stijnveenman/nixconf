@@ -25,7 +25,7 @@ wt start [OPTIONS] <BRANCH|--pr <NUMBER>>
 
 Either `<BRANCH>` or `--pr <NUMBER>` is required on the CLI.
 
-- `--base <BASE>`: Base ref to branch from (worktrunk shortcuts like `pr:123` work; conflicts with `--pr`). Defaults to worktrunk's default branch.
+- `--base <BASE>`: Base ref to branch from (worktrunk shortcuts like `pr:123` work; conflicts with `--pr`). When creating a new branch without `--base`, `wt start` fetches `origin`'s default branch (falling back to `main`) and uses `origin/<default-branch>`.
 - `--pr <NUMBER>`: Start from pull request `<NUMBER>`'s head branch.
 - `--fix`: Prompt the agent to fix failed CI checks on the PR, push, and disable auto-merge (requires `--pr`, conflicts with `--prompt-file`; `-p` appends extra steering).
 - `-p, --prompt <PROMPT>` / `--prompt-file <FILE>`: Initial prompt for Pi (mutually exclusive).
@@ -36,7 +36,7 @@ Either `<BRANCH>` or `--pr <NUMBER>` is required on the CLI.
 
 ## Dispatch rules
 
-1. **Base branch**: Unless the user specifies `--pr` or a different base ref, fetch the remote first (`git fetch origin`) and pass `--base origin/main` (or `origin/<default-branch>` if the repo's default branch isn't `main`) so new worktrees always start from the latest remote default branch instead of a potentially stale local `main`.
+1. **Base branch**: When creating a new branch without `--base` or `--pr`, `wt start` automatically fetches `origin`'s default branch (falling back to `main`) and branches from `origin/<default-branch>`. Only pass `--base` when the user specifies a different base ref.
 2. **Branch name**: If the user didn't give `<BRANCH>` or `--pr`, choose `<prefix>/<words>` (`prefix` in `feature`, `fix`, `chore`, `docs`, `refactor`, `test`, `perf`, `ci`, `build`; 2–5 lowercase hyphenated words; never include Jira ticket keys). Check `git show-ref --verify --quiet refs/heads/<branch>` and append `-2`, `-3`, … if taken so an existing local branch isn't reused.
 3. **Prompt**: The new Pi session has no conversation history — include relevant context from the current chat (including any Jira ticket keys or links). Use repo-relative paths for repo files and absolute paths for external files (screenshots, temp files). For multi-line prompts, write a temp file, pass `--prompt-file`, and remove it after `wt start` exits.
 4. **Execution**: Allow a ~300s command timeout for `direnv`/startup. Run multiple `wt start` calls in parallel when asked for multiple worktrees. If `wt start` fails with `could not confirm prompt delivery`, do **not** re-run blindly — the prompt may already have been sent; report it to the user first.

@@ -20,6 +20,22 @@ if name == "git":
         sys.exit(0 if os.environ.get("EXISTING") else 1)
     if args[0] == "rev-parse":
         print(os.environ.get("GIT_COMMON_DIR_MOCK", "/tmp/airport-control/.git"))
+    if args[0] == "symbolic-ref":
+        origin_head = os.environ.get("ORIGIN_HEAD")
+        if origin_head:
+            print(origin_head)
+            sys.exit(0)
+        sys.exit(1)
+    if args[0] == "fetch":
+        if os.environ.get("FAIL_FETCH"):
+            print("fatal: could not fetch", file=sys.stderr)
+            sys.exit(1)
+    sys.exit(0)
+if name == "gh":
+    if args[:2] == ["pr", "view"]:
+        print("pr-head-branch")
+        sys.exit(0)
+    print("{}")
     sys.exit(0)
 if name == "wt":
     if os.environ.get("FAIL_WT"):
@@ -132,11 +148,39 @@ with tempfile.TemporaryDirectory(prefix="wt-start-test-") as temp:
         assert result.returncode != 0, args
         assert not log, log
 
-    # Existing branch does not pass --create.
+    # Existing branch does not pass --create or fetch origin.
     result, log = run(["feature-one", "--prompt", "hello"], EXISTING="1")
     assert result.returncode == 0, result.stderr
     assert next(call for call in log if call[0] == "wt") == [
         "wt", "switch", "--no-cd", "--format=json", "feature-one"]
+    assert not any(call[:2] == ["git", "fetch"] for call in log)
+
+    # New branch without --base fetches origin main (fallback) and uses origin/main.
+    result, log = run(["feature-one"])
+    assert result.returncode == 0, result.stderr
+    assert ["git", "fetch", "origin", "main"] in log
+    assert log.index(["git", "fetch", "origin", "main"]) < log.index(
+        ["wt", "switch", "--no-cd", "--format=json", "--create", "--base", "origin/main", "feature-one"]
+    )
+
+    # New branch without --base respects origin/HEAD when set.
+    result, log = run(["feature-one"], ORIGIN_HEAD="refs/remotes/origin/master")
+    assert result.returncode == 0, result.stderr
+    assert ["git", "fetch", "origin", "master"] in log
+    assert next(call for call in log if call[0] == "wt") == [
+        "wt", "switch", "--no-cd", "--format=json", "--create", "--base", "origin/master", "feature-one"]
+
+    # Failed fetch aborts before creating worktree or launching rex.
+    result, log = run(["feature-one"], FAIL_FETCH="1")
+    assert result.returncode != 0
+    assert not any(call[0] in ("wt", "rex") for call in log)
+
+    # --pr does not fetch origin main or pass --base.
+    result, log = run(["--pr", "42"])
+    assert result.returncode == 0, result.stderr
+    assert not any(call[:2] == ["git", "fetch"] for call in log)
+    assert next(call for call in log if call[0] == "wt") == [
+        "wt", "switch", "--no-cd", "--format=json", "pr:42"]
 
     # Argument validation.
     for args in ([], ["feature", "--base"], ["feature", "-p"], ["feature", "--bad"],
@@ -145,9 +189,10 @@ with tempfile.TemporaryDirectory(prefix="wt-start-test-") as temp:
         assert result.returncode != 0, args
         assert not log, log
 
-    # Base shortcuts (e.g. pr:123).
+    # Base shortcuts (e.g. pr:123) do not fetch origin main.
     result, log = run(["feature", "--base", "pr:123"])
     assert result.returncode == 0, result.stderr
+    assert not any(call[:2] == ["git", "fetch"] for call in log)
     assert next(call for call in log if call[0] == "wt") == [
         "wt", "switch", "--no-cd", "--format=json", "--create",
         "--base", "pr:123", "feature"]

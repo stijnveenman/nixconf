@@ -164,6 +164,7 @@ pub fn start(mut o: Options) -> Res<()> {
 
     let mut args: Vec<String> = ["switch", "--no-cd", "--format=json"].map(String::from).into();
     let target;
+    let mut base = o.base.clone();
     if let Some(pr) = o.pr {
         // Worktrunk fetches the PR head (including forks) via the pr: shortcut.
         target = format!("pr:{pr}");
@@ -172,10 +173,15 @@ pub fn start(mut o: Options) -> Res<()> {
         let exists = run("git", &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")], false)?;
         if !exists.ok {
             args.push("--create".into());
+            if base.is_none() {
+                let default_branch = origin_default_branch();
+                ok("git", &["fetch", "origin", &default_branch], false)?;
+                base = Some(format!("origin/{default_branch}"));
+            }
         }
     }
     // Worktrunk resolves and validates bases, including shortcuts such as pr:123.
-    if let Some(base) = &o.base {
+    if let Some(base) = &base {
         args.push("--base".into());
         args.push(base.clone());
     }
@@ -184,6 +190,20 @@ pub fn start(mut o: Options) -> Res<()> {
     let checkout = need(&wt_in_shell(&refs)?, "worktree path", &["path"])?;
 
     start_rex(&o, &repo_name, &branch, &checkout, &prompt)
+}
+
+fn origin_default_branch() -> String {
+    run("git", &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], false)
+        .ok()
+        .filter(|r| r.ok)
+        .and_then(|r| {
+            r.stdout
+                .trim()
+                .strip_prefix("refs/remotes/origin/")
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        })
+        .unwrap_or_else(|| "main".into())
 }
 
 fn repo_name_from_git() -> Res<String> {
