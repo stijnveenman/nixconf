@@ -19,6 +19,7 @@ in {
       hm.hunk
       hm.ghostty
       hm.rex
+      hm.noop-opener
       hm.opencode
       hm.pi
       hm.agent-skills
@@ -71,7 +72,11 @@ in {
       pkgs.alejandra
 
       # fonts
-      pkgs.nerd-fonts.jetbrains-mono
+      (pkgs.runCommand "jetbrains-mono-nerd-font-mono" {} ''
+        mkdir -p $out/share/fonts/truetype/NerdFonts/JetBrainsMono
+        ln -s ${pkgs.nerd-fonts.jetbrains-mono}/share/fonts/truetype/NerdFonts/JetBrainsMono/JetBrainsMonoNerdFontMono-*.ttf \
+          $out/share/fonts/truetype/NerdFonts/JetBrainsMono/
+      '')
     ];
 
     programs.zsh.shellAliases = {
