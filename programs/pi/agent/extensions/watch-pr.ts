@@ -27,6 +27,7 @@ import { createInterface } from "node:readline";
 import type { ExtensionAPI, ExtensionContext, Theme, ThemeBg } from "@earendil-works/pi-coding-agent";
 import {
   CONFIG_DIR_NAME,
+  convertToLlm,
   getAgentDir,
   getLanguageFromPath,
   getMarkdownTheme,
@@ -71,16 +72,42 @@ type Thread = {
 
 type CopilotResolutionReason = "WONT_FIX" | "INVALID";
 
-type CopilotDecision =
-  | { action: "fix" }
-  | { action: "wont-fix" }
-  | { action: "incorrect" }
+type TriageRecommendation = {
+  text: string;
+  action?: number;
+};
+
+type TriageRecommendationState =
+  | { status: "loading" }
+  | { status: "ready"; recommendation: TriageRecommendation }
+  | { status: "error"; message: string };
+
+type TriageOption<A extends string> = {
+  action: A;
+  label: string;
+  hint?: string;
+};
+
+type TriageDecision<A extends string> =
+  | { action: Exclude<A, "fix-with-steering"> }
   | { action: "fix-with-steering"; steering: string };
 
-const COPILOT_OPTIONS: ReadonlyArray<{ action: CopilotDecision["action"]; label: string; hint?: string }> = [
+type CopilotAction = "fix" | "wont-fix" | "incorrect" | "fix-with-steering";
+type CopilotDecision = TriageDecision<CopilotAction>;
+
+const COPILOT_OPTIONS: ReadonlyArray<TriageOption<CopilotAction>> = [
   { action: "fix", label: "Fix" },
   { action: "wont-fix", label: "Won't fix", hint: "resolve in GitHub" },
   { action: "incorrect", label: "Incorrect", hint: "resolve in GitHub" },
+  { action: "fix-with-steering", label: "Fix with steering" },
+];
+
+type TicsAction = "fix" | "ignore" | "fix-with-steering";
+type TicsDecision = TriageDecision<TicsAction>;
+
+const TICS_OPTIONS: ReadonlyArray<TriageOption<TicsAction>> = [
+  { action: "fix", label: "Fix" },
+  { action: "ignore", label: "Ignore", hint: "skip this failure" },
   { action: "fix-with-steering", label: "Fix with steering" },
 ];
 
@@ -228,67 +255,74 @@ function isCopilotThread(t: Thread): boolean {
   return t.comments.some((c) => isCopilotAuthor(c.author));
 }
 
+function buildCopilotRecommendationPrompt(w: Watch, thread: Thread): string {
+  const location = formatThreadLocation(thread);
+  const diffSection = thread.diffHunk
+    ? `\n\nDiff hunk:\n\`\`\`diff\n${thread.diffHunk}\n\`\`\``
+    : "";
+  const commentsSection = thread.comments
+    .map((c) => `@${c.author}:\n${c.body}`)
+    .join("\n\n---\n\n");
+
+  return [
+    `GitHub Copilot left a review comment on PR #${w.number} (${w.title}) at ${location}.`,
+    `Using our conversation context, give a brief recommendation on how to handle it.`,
+    `Do not call any tools. Reply with plain text in exactly this format:`,
+    `Action: <1, 2, or 3>`,
+    `Recommendation: <1-2 concise sentences explaining why>`,
+    ``,
+    `Actions:`,
+    `1 = Fix (valid issue worth fixing)`,
+    `2 = Won't fix (technically true or stylistic, but intentional or not worth changing)`,
+    `3 = Incorrect (Copilot misunderstood the code, context, or behavior)`,
+    diffSection,
+    ``,
+    `Copilot comment:`,
+    commentsSection,
+  ].join("\n");
+}
+
+function isTicsCheck(check: Check): boolean {
+  return /\btics/i.test(check.name) || (check.workflow ? /\btics/i.test(check.workflow) : false);
+}
+
+function buildTicsRecommendationPrompt(w: Watch, check: Check, summary: string): string {
+  const checkName = check.workflow ? `${check.workflow} / ${check.name}` : check.name;
+  return [
+    `The TICS quality gate CI check (${checkName}) failed on PR #${w.number} (${w.title}).`,
+    `Using our conversation context, give a brief recommendation on how to handle it.`,
+    `Do not call any tools. Reply with plain text in exactly this format:`,
+    `Action: <1 or 2>`,
+    `Recommendation: <1-2 concise sentences explaining why>`,
+    ``,
+    `Actions:`,
+    `1 = Fix (real code quality issue or coding standard violation worth fixing)`,
+    `2 = Ignore (noisy metric like cyclomatic complexity or stylistic rule not worth refactoring for)`,
+    ``,
+    `TICS failure summary:`,
+    summary,
+  ].join("\n");
+}
+
+function parseTriageRecommendation(raw: string, maxAction: number): TriageRecommendation {
+  const trimmed = raw.trim();
+  const actionMatch = trimmed.match(/(?:^|\n)\s*(?:\*\*)?(?:Recommended\s+)?Action(?:\*\*)?\s*:\s*\**(\d+)\b/i);
+  const parsedAction = actionMatch ? Number(actionMatch[1]) : undefined;
+  const action =
+    parsedAction !== undefined && parsedAction >= 1 && parsedAction <= maxAction ? parsedAction : undefined;
+
+  const withoutAction = trimmed
+    .replace(/(?:^|\n)\s*(?:\*\*)?(?:Recommended\s+)?Action(?:\*\*)?\s*:[^\n]*/i, "")
+    .trim();
+  const recMatch = withoutAction.match(/(?:^|\n)\s*(?:\*\*)?Recommendation(?:\*\*)?\s*:\s*([\s\S]+)/i);
+  const text = (recMatch ? recMatch[1]! : withoutAction)
+    .replace(/\s*\n+\s*/g, " ")
+    .trim();
+
+  return { text: text || trimmed, action };
+}
+
 type StreamState = "connecting" | "streaming" | "polling";
-
-type ProgramStatusState = "idle" | "working" | "blocked" | "done" | "error" | "clear";
-type ProgramStatusKind = "permission" | "question" | "auth";
-type ProgramStatusReport = {
-  state: ProgramStatusState;
-  id: string;
-  kind?: ProgramStatusKind;
-  progress?: number;
-  title?: string;
-  message?: string;
-};
-
-const MAX_STATUS_TITLE_BYTES = 192;
-const MAX_STATUS_MESSAGE_BYTES = 2048;
-
-function truncateUtf8(text: string, maxBytes: number): string {
-  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
-  let bytes = 0;
-  let end = 0;
-  for (const char of text) {
-    const size = Buffer.byteLength(char, "utf8");
-    if (bytes + size > maxBytes) break;
-    bytes += size;
-    end += char.length;
-  }
-  return text.slice(0, end);
-}
-
-function sanitizeStatusText(text: string, maxBytes: number): string {
-  return truncateUtf8(text.replace(/[\x00-\x1f\x7f-\x9f]/g, " ").trim(), maxBytes);
-}
-
-function formatProgramStatusReport(report: ProgramStatusReport): string {
-  const pairs = [`state=${report.state}`, `id=${report.id}`];
-  if (report.state === "blocked" && report.kind) {
-    pairs.push(`kind=${report.kind}`);
-  }
-  if ((report.state === "working" || report.state === "blocked") && report.progress !== undefined) {
-    const p = Math.max(0, Math.min(100, Math.round(report.progress)));
-    pairs.push(`progress=${p}`);
-  }
-  if (report.state !== "clear") {
-    if (report.title) {
-      const title = sanitizeStatusText(report.title, MAX_STATUS_TITLE_BYTES);
-      if (title) pairs.push(`title=${Buffer.from(title, "utf8").toString("base64")}`);
-    }
-    if (report.message) {
-      const msg = sanitizeStatusText(report.message, MAX_STATUS_MESSAGE_BYTES);
-      if (msg) pairs.push(`msg=${Buffer.from(msg, "utf8").toString("base64")}`);
-    }
-  }
-  return `\x1b]7501;${pairs.join(":")}\x1b\\`;
-}
-
-function canEmitProgramStatus(ctx: ExtensionContext): boolean {
-  if (ctx.mode !== "tui" || !process.stdout.isTTY) return false;
-  if (process.env.PI_PROGRAM_STATUS === "0") return false;
-  if (process.env.PI_PROGRAM_STATUS !== "1" && (process.env.TMUX || process.env.STY)) return false;
-  return true;
-}
 
 type Watch = {
   number: number;
@@ -315,6 +349,7 @@ type Watch = {
   // Widget state
   checks?: Check[];
   unresolvedThreads?: number;
+  copilotNoOpenIssues?: boolean;
   conflicting?: boolean;
   conflictNotified?: boolean;
   approval?: { decision: string | null; approvers: string[]; changeRequesters: string[] };
@@ -323,10 +358,6 @@ type Watch = {
   error?: string;
   nextPollAt?: number;
   lastActivityAt: number;
-  // Program status (OSC 7501) state
-  blockedMessage?: string;
-  programStatusState?: ProgramStatusState;
-  lastProgramStatus?: string;
 };
 
 const STREAM_EVENTS = [
@@ -357,6 +388,10 @@ const SUMMARY_PROMPT = `You summarise failing CI jobs for a coding agent that wi
 For each failing job give: the job name, the failing step, the exact key error messages
 (quote them, include file:line when present), and the most likely cause in one sentence.
 Be concise. Do not propose code changes. Ignore noise such as setup steps and warnings unrelated to the failure.`;
+
+const TICS_SUMMARY_PROMPT = `You summarise a failing TICS quality gate CI log for a developer triaging whether to fix or ignore it.
+List each failed quality gate item (file, function/metric, delta/reason) and any new coding standard or compiler warning violations (rule, level, delta).
+Include the TICS Explorer URL if present. Be concise, use short markdown bullet points, and ignore setup/upload noise.`;
 
 const NO_REPLY_NOTE = `IMPORTANT: Never reply to, react to, resolve, or post PR comments or reviews
 (no \`gh pr comment\`, \`gh pr review\`, \`gh api\` comment/review mutations). Only change code.`;
@@ -482,86 +517,6 @@ export default function (pi: ExtensionAPI) {
   let triaging = false;
   const isActive = (w: Watch) => watches.get(w.number) === w;
   const widgetKey = (w: Watch) => `${WIDGET}-${w.number}`;
-  const statusId = (w: Watch) => `${WIDGET}/${w.number}`;
-  const statusTitle = (w: Watch) => `PR #${w.number}`;
-
-  function writeProgramStatus(w: Watch, report: ProgramStatusReport) {
-    if (!canEmitProgramStatus(w.ctx)) return;
-    const encoded = formatProgramStatusReport(report);
-    if (encoded === w.lastProgramStatus) return;
-    w.lastProgramStatus = encoded;
-    w.programStatusState = report.state;
-    process.stdout.write(encoded);
-  }
-
-  function clearProgramStatus(w: Watch) {
-    writeProgramStatus(w, { state: "clear", id: statusId(w) });
-  }
-
-  function computeProgramStatus(w: Watch): ProgramStatusReport {
-    const id = statusId(w);
-    const title = statusTitle(w);
-
-    if (w.blockedMessage) {
-      return { state: "blocked", id, kind: "question", title, message: w.blockedMessage };
-    }
-    if (w.fixing) {
-      return { state: "working", id, title, message: `Fixing PR #${w.number}` };
-    }
-    if (w.checks === undefined || w.unresolvedThreads === undefined) {
-      return { state: "working", id, title, message: `Checking PR #${w.number}…` };
-    }
-
-    const total = w.checks.length;
-    const failing = w.checks.filter((c) => c.bucket === "fail" || c.bucket === "cancel").length;
-    const pending = w.checks.filter((c) => c.bucket === "pending").length;
-    const passed = w.checks.filter((c) => c.bucket === "pass").length;
-
-    if (pending > 0) {
-      const completed = total - pending;
-      const progress = total > 0 ? Math.min(99, Math.round((completed / total) * 100)) : undefined;
-      return {
-        state: "working",
-        id,
-        title,
-        progress,
-        message: `${pending} check${pending === 1 ? "" : "s"} pending`,
-      };
-    }
-
-    if (total > 0 && failing === 0 && w.unresolvedThreads === 0 && !w.conflicting) {
-      return {
-        state: "done",
-        id,
-        title,
-        message: `Checks green (${passed} passed), no unresolved Copilot comments`,
-      };
-    }
-
-    if (w.conflicting) {
-      return { state: "error", id, title, message: "Merge conflicts" };
-    }
-
-    if (failing > 0) {
-      return { state: "error", id, title, message: `${failing} failing check${failing === 1 ? "" : "s"}` };
-    }
-
-    if (w.unresolvedThreads > 0) {
-      return {
-        state: "idle",
-        id,
-        title,
-        message: `${w.unresolvedThreads} unresolved Copilot thread${w.unresolvedThreads === 1 ? "" : "s"}`,
-      };
-    }
-
-    return { state: "working", id, title, message: "Waiting for checks" };
-  }
-
-  function syncProgramStatus(w: Watch) {
-    if (!isActive(w)) return;
-    writeProgramStatus(w, computeProgramStatus(w));
-  }
 
   function clearStreamTimers(w: Watch) {
     if (w.debounceTimer) {
@@ -587,7 +542,7 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  function stop(w: Watch, reason?: string, options?: { keepDone?: boolean }) {
+  function stop(w: Watch, reason?: string) {
     if (!isActive(w)) return;
     watches.delete(w.number);
     w.abort.abort();
@@ -598,9 +553,6 @@ export default function (pi: ExtensionAPI) {
     stopStream(w);
     w.unsubscribeInput();
     w.ctx.ui.setWidget(widgetKey(w), undefined);
-    if (!(options?.keepDone && w.programStatusState === "done")) {
-      clearProgramStatus(w);
-    }
     if (reason) w.ctx.ui.notify(`Stopped watching PR #${w.number}: ${reason}`, "info");
   }
 
@@ -652,8 +604,13 @@ export default function (pi: ExtensionAPI) {
       function commentsRow(): { icon: string; text: string } {
         const n = w.unresolvedThreads;
         if (n === undefined) return { icon: spin(), text: theme.fg("muted", "loading…") };
-        if (n === 0) return { icon: theme.fg("success", "✓"), text: theme.fg("muted", "no unresolved Copilot threads") };
-        return { icon: theme.fg("warning", "●"), text: theme.fg("warning", `${n} unresolved Copilot thread${n === 1 ? "" : "s"}`) };
+        if (n > 0) {
+          return { icon: theme.fg("warning", "●"), text: theme.fg("warning", `${n} unresolved Copilot thread${n === 1 ? "" : "s"}`) };
+        }
+        if (w.copilotNoOpenIssues) {
+          return { icon: theme.fg("success", "✓"), text: theme.fg("success", "no open issues") };
+        }
+        return { icon: theme.fg("dim", "·"), text: theme.fg("muted", "no unresolved Copilot threads") };
       }
 
       function approvalRow(): { icon: string; text: string } {
@@ -766,15 +723,23 @@ export default function (pi: ExtensionAPI) {
       url: n.url,
       createdAt: n.createdAt ?? "",
     });
+    const prComments = (pr.comments.nodes as any[]).map(toComment);
+    const reviews = (pr.reviews.nodes as any[]).map(toComment);
+    const latestCopilotComment = [...prComments].reverse().find((c) => isCopilotAuthor(c.author));
+    const latestCopilotReview = [...reviews].reverse().find((c) => isCopilotAuthor(c.author));
+    const copilotNoOpenIssues =
+      (latestCopilotComment ? /\bno open issues\b/i.test(latestCopilotComment.body) : false) ||
+      (latestCopilotReview ? /\bno open issues\b/i.test(latestCopilotReview.body) : false);
     return {
       state: pr.state as string,
       conflicting: pr.mergeable === "CONFLICTING",
+      copilotNoOpenIssues,
       approval: {
         decision: (pr.reviewDecision ?? null) as string | null,
         approvers: (pr.latestOpinionatedReviews.nodes as any[]).filter((n) => n.state === "APPROVED").map((n) => n.author?.login ?? "ghost"),
         changeRequesters: (pr.latestOpinionatedReviews.nodes as any[]).filter((n) => n.state === "CHANGES_REQUESTED").map((n) => n.author?.login ?? "ghost"),
       },
-      general: [...pr.comments.nodes, ...pr.reviews.nodes].map(toComment),
+      general: [...prComments, ...reviews],
       threads: (pr.reviewThreads.nodes as any[])
         .filter((t) => !t.isResolved)
         .map((t): Thread => ({
@@ -809,28 +774,66 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  async function triageCopilotIssue(
+  async function recommendIssue(
     w: Watch,
-    thread: Thread,
-    index: number,
-    total: number,
-  ): Promise<CopilotDecision | null> {
-    const comments = thread.comments;
-    const location = formatThreadLocation(thread);
-    const url = comments[0]?.url;
-    const bodyMarkdown =
-      comments.length === 1
-        ? comments[0]!.body
-        : comments.map((c) => `**@${c.author}:**\n\n${c.body}`).join("\n\n---\n\n");
+    prompt: string,
+    maxAction: number,
+    signal: AbortSignal,
+  ): Promise<TriageRecommendation> {
+    const model = w.ctx.model;
+    if (!model) throw new Error("no active model");
 
-    return w.ctx.ui.custom<CopilotDecision | null>(
+    const sessionMessages = convertToLlm(w.ctx.sessionManager.buildSessionProjection().messages);
+    const userMessage = {
+      role: "user" as const,
+      content: [{ type: "text" as const, text: prompt }],
+      timestamp: Date.now(),
+    };
+    const hasLeadingSystem = sessionMessages[0]?.role === "system";
+    const context = hasLeadingSystem
+      ? { messages: [...sessionMessages, userMessage] }
+      : { systemPrompt: w.ctx.getSystemPrompt(), messages: [...sessionMessages, userMessage] };
+
+    const response = await w.ctx.modelRegistry.complete(model, context, { signal });
+    if (response.stopReason === "error" || response.stopReason === "aborted") {
+      throw new Error(response.errorMessage || response.stopReason);
+    }
+    const text = response.content
+      .filter((c): c is { type: "text"; text: string } => c.type === "text")
+      .map((c) => c.text)
+      .join("\n")
+      .trim();
+    if (!text) throw new Error("empty recommendation");
+    return parseTriageRecommendation(text, maxAction);
+  }
+
+  async function runTriageUi<A extends string>(
+    w: Watch,
+    params: {
+      title: string;
+      subtitle: string;
+      url?: string;
+      bodyMarkdown: string;
+      renderPreview?: (width: number, theme: Theme) => string[];
+      options: ReadonlyArray<TriageOption<A>>;
+      recommendationPromise: Promise<TriageRecommendationState>;
+      blockedMessage: string;
+    },
+  ): Promise<TriageDecision<A> | null> {
+    const { title, subtitle, url, bodyMarkdown, renderPreview, options, recommendationPromise, blockedMessage } = params;
+
+    return w.ctx.ui.custom<TriageDecision<A> | null>(
       (tui, theme, keybindings, done) => {
         let optionIndex = 0;
+        let userNavigated = false;
         let editMode = false;
         let scrollOffset = 0;
         let isFocused = false;
         let cachedWidth: number | undefined;
         let cachedLines: string[] | undefined;
+        let recState: TriageRecommendationState = { status: "loading" };
+        let spinnerFrame = 0;
+        let closed = false;
 
         const markdown = new Markdown(bodyMarkdown, 1, 0, getMarkdownTheme());
         const editorTheme: EditorTheme = {
@@ -862,10 +865,33 @@ export default function (pi: ExtensionAPI) {
           tui.requestRender();
         }
 
+        const spinnerInterval = setInterval(() => {
+          if (closed || recState.status !== "loading") return;
+          spinnerFrame = (spinnerFrame + 1) % SPINNER.length;
+          refresh();
+        }, 80);
+
+        function finish(decision: TriageDecision<A> | null) {
+          if (closed) return;
+          closed = true;
+          clearInterval(spinnerInterval);
+          done(decision);
+        }
+
+        void recommendationPromise.then((state) => {
+          recState = state;
+          if (!userNavigated && !editMode && state.status === "ready" && state.recommendation.action !== undefined) {
+            const idx = state.recommendation.action - 1;
+            if (idx >= 0 && idx < options.length) optionIndex = idx;
+          }
+          clearInterval(spinnerInterval);
+          if (!closed) refresh();
+        });
+
         editor.onSubmit = (value) => {
           const trimmed = value.trim();
           if (trimmed) {
-            done({ action: "fix-with-steering", steering: trimmed });
+            finish({ action: "fix-with-steering", steering: trimmed });
           } else {
             editMode = false;
             editor.setText("");
@@ -875,16 +901,17 @@ export default function (pi: ExtensionAPI) {
         };
 
         function triggerOption(idx: number) {
-          const opt = COPILOT_OPTIONS[idx];
+          const opt = options[idx];
           if (!opt) return;
           if (opt.action === "fix-with-steering") {
+            userNavigated = true;
             optionIndex = idx;
             editMode = true;
             syncFocus();
             refresh();
             return;
           }
-          done({ action: opt.action });
+          finish({ action: opt.action as Exclude<A, "fix-with-steering"> });
         }
 
         const component: Focusable & {
@@ -914,12 +941,14 @@ export default function (pi: ExtensionAPI) {
             }
 
             if (keybindings.matches(data, "tui.select.up")) {
-              optionIndex = (optionIndex - 1 + COPILOT_OPTIONS.length) % COPILOT_OPTIONS.length;
+              userNavigated = true;
+              optionIndex = (optionIndex - 1 + options.length) % options.length;
               refresh();
               return;
             }
             if (keybindings.matches(data, "tui.select.down")) {
-              optionIndex = (optionIndex + 1) % COPILOT_OPTIONS.length;
+              userNavigated = true;
+              optionIndex = (optionIndex + 1) % options.length;
               refresh();
               return;
             }
@@ -928,7 +957,7 @@ export default function (pi: ExtensionAPI) {
               return;
             }
             if (keybindings.matches(data, "tui.select.cancel")) {
-              done(null);
+              finish(null);
               return;
             }
             if (matchesKey(data, Key.pageUp) || matchesKey(data, "ctrl+u")) {
@@ -941,8 +970,9 @@ export default function (pi: ExtensionAPI) {
               refresh();
               return;
             }
-            if (data === "1" || data === "2" || data === "3" || data === "4") {
-              triggerOption(Number(data) - 1);
+            if (/^[1-9]$/.test(data)) {
+              const idx = Number(data) - 1;
+              if (idx < options.length) triggerOption(idx);
             }
           },
           render(width: number): string[] {
@@ -967,17 +997,17 @@ export default function (pi: ExtensionAPI) {
 
             lines.push(theme.fg("accent", "─".repeat(renderWidth)));
 
-            const locationText = url ? hyperlink(theme.fg("accent", location), url) : theme.fg("accent", location);
+            const subtitleText = url ? hyperlink(theme.fg("accent", subtitle), url) : theme.fg("accent", subtitle);
             const header =
-              theme.fg("accent", theme.bold(`Copilot issue ${index + 1}/${total}`)) +
+              theme.fg("accent", theme.bold(title)) +
               sep +
               theme.fg("muted", `PR #${w.number}`) +
               sep +
-              locationText;
+              subtitleText;
             addWrappedWithPrefix(" ", header);
             lines.push("");
 
-            const previewLines = renderDiffPreview(thread, renderWidth, theme);
+            const previewLines = renderPreview ? renderPreview(renderWidth, theme) : [];
             const markdownLines = [...markdown.render(renderWidth)];
             const allBodyLines = previewLines.length > 0 ? [...previewLines, "", ...markdownLines] : markdownLines;
             const maxScroll = Math.max(0, allBodyLines.length - MAX_ISSUE_BODY_LINES);
@@ -994,16 +1024,37 @@ export default function (pi: ExtensionAPI) {
             }
 
             lines.push("");
-            for (let i = 0; i < COPILOT_OPTIONS.length; i++) {
-              const opt = COPILOT_OPTIONS[i]!;
+            if (recState.status === "loading") {
+              addWrappedWithPrefix(
+                " ",
+                theme.bold("Recommendation: ") +
+                  theme.fg("accent", SPINNER[spinnerFrame]!) +
+                  " " +
+                  theme.fg("muted", "thinking…"),
+              );
+            } else if (recState.status === "ready") {
+              addWrappedWithPrefix(" ", theme.bold("Recommendation: ") + theme.fg("text", recState.recommendation.text));
+            } else {
+              addWrappedWithPrefix(
+                " ",
+                theme.bold("Recommendation: ") + theme.fg("dim", `unavailable (${recState.message})`),
+              );
+            }
+
+            const recommendedAction = recState.status === "ready" ? recState.recommendation.action : undefined;
+            lines.push("");
+            for (let i = 0; i < options.length; i++) {
+              const opt = options[i]!;
               const selected = i === optionIndex;
+              const isRecommended = recommendedAction === i + 1;
               const isSteering = opt.action === "fix-with-steering";
               const prefix = selected ? theme.fg("accent", "> ") : "  ";
               const color = selected || (isSteering && editMode) ? "accent" : "text";
               const showHint = Boolean(opt.hint);
               const label =
                 theme.fg(color, `${i + 1}. ${opt.label}${isSteering && editMode ? " ✎" : ""}`) +
-                (showHint ? theme.fg("dim", ` (${opt.hint})`) : "");
+                (showHint ? theme.fg("dim", ` (${opt.hint})`) : "") +
+                (isRecommended ? theme.fg("success", " · recommended") : "");
               addWrappedWithPrefix(prefix, label);
             }
 
@@ -1018,7 +1069,7 @@ export default function (pi: ExtensionAPI) {
             lines.push("");
             const footer = editMode
               ? "Enter to submit · Esc to go back"
-              : "↑↓ navigate · 1–4 quick select · Enter to select · Esc to skip";
+              : `↑↓ navigate · 1–${options.length} quick select · Enter to select · Esc to skip`;
             addWrappedWithPrefix(" ", theme.fg("dim", footer));
             lines.push(theme.fg("accent", "─".repeat(renderWidth)));
 
@@ -1034,10 +1085,57 @@ export default function (pi: ExtensionAPI) {
       {
         blocked: {
           kind: "question",
-          message: `Copilot issue ${index + 1}/${total} on PR #${w.number}`,
+          message: blockedMessage,
         },
       },
     );
+  }
+
+  async function triageCopilotIssue(
+    w: Watch,
+    thread: Thread,
+    index: number,
+    total: number,
+    recommendationPromise: Promise<TriageRecommendationState>,
+  ): Promise<CopilotDecision | null> {
+    const comments = thread.comments;
+    const bodyMarkdown =
+      comments.length === 1
+        ? comments[0]!.body
+        : comments.map((c) => `**@${c.author}:**\n\n${c.body}`).join("\n\n---\n\n");
+
+    return runTriageUi(w, {
+      title: `Copilot issue ${index + 1}/${total}`,
+      subtitle: formatThreadLocation(thread),
+      url: comments[0]?.url,
+      bodyMarkdown,
+      renderPreview: (width, theme) => renderDiffPreview(thread, width, theme),
+      options: COPILOT_OPTIONS,
+      recommendationPromise,
+      blockedMessage: `Copilot issue ${index + 1}/${total} on PR #${w.number}`,
+    });
+  }
+
+  async function triageTicsIssue(
+    w: Watch,
+    check: Check,
+    summary: string,
+    index: number,
+    total: number,
+    recommendationPromise: Promise<TriageRecommendationState>,
+  ): Promise<TicsDecision | null> {
+    const checkLabel = check.workflow ? `${check.workflow} / ${check.name}` : check.name;
+    const title = total > 1 ? `TICS failure ${index + 1}/${total}` : "TICS failure";
+
+    return runTriageUi(w, {
+      title,
+      subtitle: checkLabel,
+      url: check.link,
+      bodyMarkdown: summary,
+      options: TICS_OPTIONS,
+      recommendationPromise,
+      blockedMessage: `${title} on PR #${w.number}`,
+    });
   }
 
   async function failedLog(w: Watch, check: Check): Promise<string | undefined> {
@@ -1049,7 +1147,7 @@ export default function (pi: ExtensionAPI) {
     return log.length > LOG_TAIL_CHARS ? `…${log.slice(-LOG_TAIL_CHARS)}` : log;
   }
 
-  async function summariseFailures(w: Watch, failed: Check[]): Promise<string> {
+  async function summariseFailures(w: Watch, failed: Check[], systemPrompt = SUMMARY_PROMPT): Promise<string> {
     const sections: string[] = [];
     for (const check of failed) {
       const log = await failedLog(w, check).catch(() => undefined);
@@ -1064,7 +1162,7 @@ export default function (pi: ExtensionAPI) {
       const response = await w.ctx.modelRegistry.complete(
         model,
         {
-          systemPrompt: SUMMARY_PROMPT,
+          systemPrompt,
           messages: [{ role: "user", content: [{ type: "text", text: raw }], timestamp: Date.now() }],
         },
         { signal: w.abort.signal },
@@ -1102,17 +1200,7 @@ export default function (pi: ExtensionAPI) {
     if (!isActive(w)) return;
 
     if (comments.state !== "OPEN") {
-      if (comments.state === "MERGED") {
-        writeProgramStatus(w, {
-          state: "done",
-          id: statusId(w),
-          title: statusTitle(w),
-          message: `PR #${w.number} merged`,
-        });
-        stop(w, `PR is ${comments.state.toLowerCase()}`, { keepDone: true });
-      } else {
-        stop(w, `PR is ${comments.state.toLowerCase()}`);
-      }
+      stop(w, `PR is ${comments.state.toLowerCase()}`);
       return;
     }
 
@@ -1133,8 +1221,11 @@ export default function (pi: ExtensionAPI) {
     for (const c of copilotGeneral) w.seenComments.add(c.id);
 
     const failed = checks.filter((c) => c.bucket === "fail" && !w.seenChecks.has(`${c.name}|${c.link}`));
+    const ticsFailed = failed.filter(isTicsCheck);
+    const regularFailed = failed.filter((c) => !isTicsCheck(c));
     w.checks = checks;
     w.unresolvedThreads = comments.threads.filter(isCopilotThread).length;
+    w.copilotNoOpenIssues = comments.copilotNoOpenIssues;
     w.approval = comments.approval;
     w.conflicting = comments.conflicting;
     const newConflict = comments.conflicting && !w.conflictNotified;
@@ -1148,14 +1239,18 @@ export default function (pi: ExtensionAPI) {
       copilotThreads.length === 0 &&
       !newConflict
     ) {
-      syncProgramStatus(w);
       return;
     }
 
     if (failed.length > 0) w.activity = "fetching failed logs…";
     let ciSummary: string | undefined;
+    const ticsSummaries: Array<{ check: Check; summary: string }> = [];
     try {
-      ciSummary = failed.length > 0 ? await summariseFailures(w, failed) : undefined;
+      ciSummary = regularFailed.length > 0 ? await summariseFailures(w, regularFailed) : undefined;
+      for (const check of ticsFailed) {
+        const summary = await summariseFailures(w, [check], TICS_SUMMARY_PROMPT);
+        ticsSummaries.push({ check, summary });
+      }
     } finally {
       w.activity = undefined;
     }
@@ -1165,8 +1260,76 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
+    const acceptedTicsIssues: Array<{ check: Check; summary: string; steering?: string }> = [];
     const acceptedCopilotIssues: Array<{ thread: Thread; steering?: string }> = [];
     const pendingResolutions: Array<Promise<boolean>> = [];
+
+    if (ticsSummaries.length > 0) {
+      if (w.ctx.mode !== "tui") {
+        w.ctx.ui.notify(
+          `PR #${w.number}: ${ticsSummaries.length} TICS failure${ticsSummaries.length === 1 ? "" : "s"} require interactive triage`,
+          "warning",
+        );
+        for (const { check } of ticsSummaries) w.seenChecks.add(`${check.name}|${check.link}`);
+      } else {
+        triaging = true;
+        const triageAbort = new AbortController();
+        const onWatchAbort = () => triageAbort.abort();
+        w.abort.signal.addEventListener("abort", onWatchAbort, { once: true });
+        const recommendationPromises = ticsSummaries.map(
+          ({ check, summary }): Promise<TriageRecommendationState> =>
+            recommendIssue(w, buildTicsRecommendationPrompt(w, check, summary), 2, triageAbort.signal).then(
+              (recommendation) => ({ status: "ready", recommendation }),
+              (error) => ({ status: "error", message: (error as Error).message || "failed" }),
+            ),
+        );
+        try {
+          for (let i = 0; i < ticsSummaries.length; i++) {
+            if (!isActive(w)) return;
+            const { check, summary } = ticsSummaries[i]!;
+            const label = ticsSummaries.length > 1 ? `TICS failure ${i + 1}/${ticsSummaries.length}` : "TICS failure";
+            w.activity = `triaging ${label}…`;
+            const decision = await triageTicsIssue(
+              w,
+              check,
+              summary,
+              i,
+              ticsSummaries.length,
+              recommendationPromises[i]!,
+            );
+            w.lastActivityAt = Date.now();
+            if (!isActive(w)) return;
+
+            if (!decision) {
+              for (let j = i; j < ticsSummaries.length; j++) {
+                const c = ticsSummaries[j]!.check;
+                w.seenChecks.add(`${c.name}|${c.link}`);
+              }
+              const remaining = ticsSummaries.length - i;
+              w.ctx.ui.notify(
+                `Skipped ${remaining} TICS failure${remaining === 1 ? "" : "s"} on PR #${w.number}`,
+                "info",
+              );
+              break;
+            }
+
+            w.seenChecks.add(`${check.name}|${check.link}`);
+
+            if (decision.action === "fix") {
+              acceptedTicsIssues.push({ check, summary });
+            } else if (decision.action === "fix-with-steering") {
+              acceptedTicsIssues.push({ check, summary, steering: decision.steering });
+            }
+          }
+        } finally {
+          triageAbort.abort();
+          w.abort.signal.removeEventListener("abort", onWatchAbort);
+          triaging = false;
+          w.activity = undefined;
+          w.lastActivityAt = Date.now();
+        }
+      }
+    }
 
     if (copilotThreads.length > 0) {
       if (w.ctx.mode !== "tui") {
@@ -1179,14 +1342,28 @@ export default function (pi: ExtensionAPI) {
         }
       } else {
         triaging = true;
+        const triageAbort = new AbortController();
+        const onWatchAbort = () => triageAbort.abort();
+        w.abort.signal.addEventListener("abort", onWatchAbort, { once: true });
+        const recommendationPromises = copilotThreads.map(
+          (thread): Promise<TriageRecommendationState> =>
+            recommendIssue(w, buildCopilotRecommendationPrompt(w, thread), 3, triageAbort.signal).then(
+              (recommendation) => ({ status: "ready", recommendation }),
+              (error) => ({ status: "error", message: (error as Error).message || "failed" }),
+            ),
+        );
         try {
           for (let i = 0; i < copilotThreads.length; i++) {
             if (!isActive(w)) return;
             const thread = copilotThreads[i]!;
             w.activity = `triaging Copilot issue ${i + 1}/${copilotThreads.length}…`;
-            w.blockedMessage = `Copilot issue ${i + 1}/${copilotThreads.length} on PR #${w.number}`;
-            syncProgramStatus(w);
-            const decision = await triageCopilotIssue(w, thread, i, copilotThreads.length);
+            const decision = await triageCopilotIssue(
+              w,
+              thread,
+              i,
+              copilotThreads.length,
+              recommendationPromises[i]!,
+            );
             w.lastActivityAt = Date.now();
             if (!isActive(w)) return;
 
@@ -1234,11 +1411,11 @@ export default function (pi: ExtensionAPI) {
             }
           }
         } finally {
+          triageAbort.abort();
+          w.abort.signal.removeEventListener("abort", onWatchAbort);
           triaging = false;
           w.activity = undefined;
-          w.blockedMessage = undefined;
           w.lastActivityAt = Date.now();
-          syncProgramStatus(w);
         }
       }
     }
@@ -1250,30 +1427,27 @@ export default function (pi: ExtensionAPI) {
 
     w.lastActivityAt = Date.now();
     if (newConflict) w.conflictNotified = true;
-    for (const c of failed) w.seenChecks.add(`${c.name}|${c.link}`);
+    for (const c of regularFailed) w.seenChecks.add(`${c.name}|${c.link}`);
     for (const t of otherThreads) for (const c of t.comments) w.seenComments.add(c.id);
     for (const c of otherGeneral) w.seenComments.add(c.id);
 
     const hasAgentWork =
       !!ciSummary ||
+      acceptedTicsIssues.length > 0 ||
       otherThreads.length > 0 ||
       otherGeneral.length > 0 ||
       acceptedCopilotIssues.length > 0 ||
       newConflict;
 
     if (!hasAgentWork) {
-      syncProgramStatus(w);
       if (pendingResolutions.length > 0) {
         void Promise.all(pendingResolutions).then((results) => {
           const resolved = results.filter(Boolean).length;
-          if (isActive(w)) {
-            syncProgramStatus(w);
-            if (resolved > 0) {
-              w.ctx.ui.notify(
-                `Resolved ${resolved} Copilot issue${resolved === 1 ? "" : "s"} on PR #${w.number}`,
-                "info",
-              );
-            }
+          if (resolved > 0 && isActive(w)) {
+            w.ctx.ui.notify(
+              `Resolved ${resolved} Copilot issue${resolved === 1 ? "" : "s"} on PR #${w.number}`,
+              "info",
+            );
           }
         });
       }
@@ -1286,6 +1460,16 @@ export default function (pi: ExtensionAPI) {
     ];
     if (ciSummary) {
       parts.push(`## Failing CI checks\n\n${ciSummary}\n\nFix the failing checks.`);
+    }
+    if (acceptedTicsIssues.length > 0) {
+      const formatted = acceptedTicsIssues.map(({ check, summary, steering }) => {
+        const title = check.workflow ? `${check.workflow} / ${check.name}` : check.name;
+        const steeringBlock = steering ? `\n\n**User steering:** ${steering}` : "";
+        return `### ${title}\n${check.link}\n\n${summary}${steeringBlock}`;
+      });
+      parts.push(
+        `## Failing TICS quality gate\n\n${formatted.join("\n\n")}\n\nFix the TICS quality gate issues listed above, following any user steering instructions.`,
+      );
     }
     if (otherThreads.length > 0 || otherGeneral.length > 0) {
       const sections: string[] = [];
@@ -1328,7 +1512,6 @@ export default function (pi: ExtensionAPI) {
 
     w.fixing = true;
     promptInFlight = true;
-    syncProgramStatus(w);
     pi.sendUserMessage(parts.join("\n\n"));
   }
 
@@ -1358,11 +1541,8 @@ export default function (pi: ExtensionAPI) {
       }
     } finally {
       w.polling = false;
-      if (isActive(w)) {
-        syncProgramStatus(w);
-        if (!promptInFlight && !triaging) {
-          flushPendingRefreshes();
-        }
+      if (isActive(w) && !promptInFlight && !triaging) {
+        flushPendingRefreshes();
       }
     }
   }
@@ -1433,7 +1613,7 @@ export default function (pi: ExtensionAPI) {
               }
               const timeoutMinutes = readSettings(w.ctx).idleTimeoutMinutes;
               if (Date.now() - w.lastActivityAt >= timeoutMinutes * 60_000) {
-                stop(w, `no activity for ${formatDuration(timeoutMinutes * 60_000)}`, { keepDone: true });
+                stop(w, `no activity for ${formatDuration(timeoutMinutes * 60_000)}`);
                 return;
               }
               if (
@@ -1479,7 +1659,7 @@ export default function (pi: ExtensionAPI) {
       if (!w.ctx.isIdle() || w.ctx.hasPendingMessages() || triaging) w.lastActivityAt = Date.now();
       const timeoutMinutes = readSettings(w.ctx).idleTimeoutMinutes;
       if (Date.now() - w.lastActivityAt >= timeoutMinutes * 60_000) {
-        stop(w, `no activity for ${formatDuration(timeoutMinutes * 60_000)}`, { keepDone: true });
+        stop(w, `no activity for ${formatDuration(timeoutMinutes * 60_000)}`);
         return;
       }
       if (w.ctx.isIdle() && !w.ctx.hasPendingMessages() && !promptInFlight && !triaging && !w.polling) {
@@ -1557,7 +1737,6 @@ export default function (pi: ExtensionAPI) {
       }
       watches.set(w.number, w);
       installWidget(w);
-      syncProgramStatus(w);
       startStream(w);
     }
     const ok = results.some((r) => r.ok);
@@ -1612,7 +1791,6 @@ export default function (pi: ExtensionAPI) {
     for (const w of watches.values()) {
       if (w.fixing) w.pendingRefresh = true;
       w.fixing = false;
-      syncProgramStatus(w);
     }
     flushPendingRefreshes();
   });
