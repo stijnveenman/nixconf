@@ -11,7 +11,7 @@ local function cwd_of(ctx)
   return p and ((p.foreground and p.foreground.cwd) or (p.child and p.child.cwd)) or nil
 end
 
-local function popup(name, title, command, env)
+local function popup(name, title, command)
   rex.action{
     name = name,
     title = title,
@@ -21,7 +21,7 @@ local function popup(name, title, command, env)
         focus = true,
         layout = rex.layout.block{
           flavor = terminal .. ".shell",
-          options = { command = command, cwd = cwd_of(ctx), env = env },
+          options = { command = command, cwd = cwd_of(ctx) },
         },
       }
       if err ~= nil then error(err, 0) end
@@ -30,5 +30,4 @@ local function popup(name, title, command, env)
 end
 
 popup("lazygit_popup", "lazygit", { "lazygit" })
-popup("wt_start_popup", "wt start", { "wt-start" }, { WT_START_POPUP = "1" })
 popup("temp_shell_popup", "temp shell")
