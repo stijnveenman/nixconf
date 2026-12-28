@@ -1,7 +1,6 @@
 # `wt start`: the Rust program in programs/wt-start, exposed as `packages.<system>.wt-start`.
 {
   perSystem = {
-    inputs',
     lib,
     pkgs,
     ...
@@ -14,7 +13,6 @@
         fileset = lib.fileset.unions (map (path: ../../programs/wt-start + "/${path}") [
           "Cargo.toml"
           "Cargo.lock"
-          "generate-branch-name.md"
           "src"
         ]);
       };
@@ -28,7 +26,6 @@
           pkgs.git-crypt
           pkgs.gh
           pkgs.worktrunk
-          inputs'.pi.packages.default
         ]}
       '';
 

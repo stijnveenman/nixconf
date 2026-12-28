@@ -6,8 +6,6 @@ pub type Res<T> = Result<T, String>;
 pub const EFFORTS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// Start a pi agent in a new worktree and multiplexer pane.
-///
-/// Without arguments, prompts for them interactively.
 #[derive(Parser)]
 #[command(name = "wt start", bin_name = "wt start", version)]
 #[command(group(clap::ArgGroup::new("target").required(true).args(["branch", "pr"])))]
@@ -51,10 +49,6 @@ pub struct Options {
     /// Focus the new agent
     #[arg(short, long)]
     pub focus: bool,
-
-    /// Generate the branch name from the prompt (set by the interactive form)
-    #[arg(skip)]
-    pub auto_branch: bool,
 }
 
 /// Branch names cannot contain whitespace: runs of it become a single `-`.
