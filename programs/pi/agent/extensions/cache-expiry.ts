@@ -5,7 +5,10 @@
 import { calculateCost } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 
-const DEFAULT_CACHE_TTL_MS = 5 * 60 * 1000;
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+const DAY_MS = 24 * HOUR_MS;
+const DEFAULT_CACHE_TTL_MS = 5 * MINUTE_MS;
 const POLL_INTERVAL_MS = 15_000;
 const MIN_REBILL_COST = 0.15;
 const WIDGET_KEY = "cache-expiry";
@@ -54,6 +57,25 @@ function formatCost(cost: number): string {
   return `$${cost.toFixed(cost >= 0.01 ? 2 : 3)}`;
 }
 
+function formatElapsed(ms: number): string {
+  if (ms >= DAY_MS) {
+    const days = Math.round(ms / DAY_MS);
+    return `${days} ${days === 1 ? "day" : "days"}`;
+  }
+  if (ms >= 6 * HOUR_MS) {
+    const hours = Math.round(ms / HOUR_MS);
+    if (hours >= 24) return "1 day";
+    return `${hours} hr`;
+  }
+  const totalMinutes = Math.floor(ms / MINUTE_MS);
+  if (totalMinutes >= 60) {
+    const hours = Math.floor(totalMinutes / 60);
+    const minutes = totalMinutes % 60;
+    return minutes > 0 ? `${hours} hr ${minutes} min` : `${hours} hr`;
+  }
+  return `${totalMinutes} min`;
+}
+
 function estimateRebillCost(ctx: ExtensionContext): { tokens: number; cost: number } | undefined {
   const model = ctx.model;
   const tokens = ctx.getContextUsage()?.tokens;
@@ -73,14 +95,14 @@ function estimateRebillCost(ctx: ExtensionContext): { tokens: number; cost: numb
 
 function getExpiryInfo(
   ctx: ExtensionContext,
-): { minutes: number; estimate: { tokens: number; cost: number } } | undefined {
+): { elapsed: string; estimate: { tokens: number; cost: number } } | undefined {
   const estimate = estimateRebillCost(ctx);
   if (!estimate || estimate.cost < MIN_REBILL_COST) return undefined;
   const lastTimestamp = getLastCacheTimestamp(ctx.sessionManager.getBranch());
   if (lastTimestamp === undefined) return undefined;
   const idleMs = Date.now() - lastTimestamp;
   if (idleMs < getCacheTtlMs(ctx)) return undefined;
-  return { minutes: Math.floor(idleMs / 60_000), estimate };
+  return { elapsed: formatElapsed(idleMs), estimate };
 }
 
 export default function (pi: ExtensionAPI) {
@@ -122,7 +144,7 @@ export default function (pi: ExtensionAPI) {
       ctx.ui.setWidget(WIDGET_KEY, undefined);
       return;
     }
-    ctx.ui.setWidget(WIDGET_KEY, [ctx.ui.theme.fg("warning", `cache expired (${expiry.minutes} min)`)]);
+    ctx.ui.setWidget(WIDGET_KEY, [ctx.ui.theme.fg("warning", `cache expired (${expiry.elapsed})`)]);
   };
 
   const startTimer = (ctx: ExtensionContext) => {
@@ -162,10 +184,10 @@ export default function (pi: ExtensionAPI) {
     if (!expiry) {
       return { action: "continue" };
     }
-    const { minutes, estimate } = expiry;
+    const { elapsed, estimate } = expiry;
     const estimateText = ` · est. re-bill ~${formatCost(estimate.cost)} (${formatTokens(estimate.tokens)} tokens)`;
     const choice = await ctx.ui.select(
-      `Prompt cache likely expired (${minutes} min${estimateText})`,
+      `Prompt cache likely expired (${elapsed}${estimateText})`,
       ["Send anyway", "Start new session", "Cancel"],
       { blockedKind: "permission" },
     );
