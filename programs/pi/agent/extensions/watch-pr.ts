@@ -794,7 +794,24 @@ export default function (pi: ExtensionAPI) {
       ? { messages: [...sessionMessages, userMessage] }
       : { systemPrompt: w.ctx.getSystemPrompt(), messages: [...sessionMessages, userMessage] };
 
-    const response = await w.ctx.modelRegistry.complete(model, context, { signal });
+    const thinkingLevel = pi.getThinkingLevel();
+    // Avoid sharing sessionId on Anthropic endpoints that use message threads,
+    // since a thread `continue` consumes the main session's stored reply state.
+    const anthropicCompat =
+      model.api === "anthropic-messages"
+        ? (model.compat as { supportsMessageThreads?: boolean } | undefined)
+        : undefined;
+    const usesAnthropicThreads =
+      model.api === "anthropic-messages" &&
+      (anthropicCompat?.supportsMessageThreads ?? model.baseUrl.includes("api.anthropic.com"));
+
+    const response = await w.ctx.modelRegistry
+      .streamSimple(model, context, {
+        signal,
+        reasoning: thinkingLevel === "off" ? undefined : thinkingLevel,
+        sessionId: usesAnthropicThreads ? undefined : w.ctx.sessionManager.getSessionId(),
+      })
+      .result();
     if (response.stopReason === "error" || response.stopReason === "aborted") {
       throw new Error(response.errorMessage || response.stopReason);
     }
@@ -805,6 +822,33 @@ export default function (pi: ExtensionAPI) {
       .trim();
     if (!text) throw new Error("empty recommendation");
     return parseTriageRecommendation(text, maxAction);
+  }
+
+  function startRecommendations(
+    w: Watch,
+    prompts: string[],
+    maxAction: number,
+    signal: AbortSignal,
+  ): Array<Promise<TriageRecommendationState>> {
+    const run = (prompt: string): Promise<TriageRecommendationState> =>
+      recommendIssue(w, prompt, maxAction, signal).then(
+        (recommendation) => ({ status: "ready", recommendation }),
+        (error) => ({ status: "error", message: (error as Error).message || "failed" }),
+      );
+
+    if (prompts.length === 0) return [];
+    // Run the first request alone so it warms the shared prompt-cache prefix
+    // before the remaining requests fan out in parallel.
+    const first = run(prompts[0]!);
+    return [
+      first,
+      ...prompts.slice(1).map((prompt) =>
+        first.then(() => {
+          if (signal.aborted) return { status: "error" as const, message: "aborted" };
+          return run(prompt);
+        }),
+      ),
+    ];
   }
 
   async function runTriageUi<A extends string>(
@@ -1276,12 +1320,11 @@ export default function (pi: ExtensionAPI) {
         const triageAbort = new AbortController();
         const onWatchAbort = () => triageAbort.abort();
         w.abort.signal.addEventListener("abort", onWatchAbort, { once: true });
-        const recommendationPromises = ticsSummaries.map(
-          ({ check, summary }): Promise<TriageRecommendationState> =>
-            recommendIssue(w, buildTicsRecommendationPrompt(w, check, summary), 2, triageAbort.signal).then(
-              (recommendation) => ({ status: "ready", recommendation }),
-              (error) => ({ status: "error", message: (error as Error).message || "failed" }),
-            ),
+        const recommendationPromises = startRecommendations(
+          w,
+          ticsSummaries.map(({ check, summary }) => buildTicsRecommendationPrompt(w, check, summary)),
+          2,
+          triageAbort.signal,
         );
         try {
           for (let i = 0; i < ticsSummaries.length; i++) {
@@ -1345,12 +1388,11 @@ export default function (pi: ExtensionAPI) {
         const triageAbort = new AbortController();
         const onWatchAbort = () => triageAbort.abort();
         w.abort.signal.addEventListener("abort", onWatchAbort, { once: true });
-        const recommendationPromises = copilotThreads.map(
-          (thread): Promise<TriageRecommendationState> =>
-            recommendIssue(w, buildCopilotRecommendationPrompt(w, thread), 3, triageAbort.signal).then(
-              (recommendation) => ({ status: "ready", recommendation }),
-              (error) => ({ status: "error", message: (error as Error).message || "failed" }),
-            ),
+        const recommendationPromises = startRecommendations(
+          w,
+          copilotThreads.map((thread) => buildCopilotRecommendationPrompt(w, thread)),
+          3,
+          triageAbort.signal,
         );
         try {
           for (let i = 0; i < copilotThreads.length; i++) {
